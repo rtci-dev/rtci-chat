@@ -1,6 +1,6 @@
 # rtci application duties: where RTCI Chat meets them
 
-rtci's clause audit (`docs/conformance/audit/` in Brainwires/rtci) has one row per normative
+rtci's clause audit (`docs/conformance/audit/` in rtci-dev/rtci) has one row per normative
 clause of the RFCs and W3C specifications the engine implements. A row whose clause binds the
 application rather than the engine is given the verdict `n/a` with a reason that names the
 application: "the application's job", its signalling, its encoder, decoder, playout or capture,

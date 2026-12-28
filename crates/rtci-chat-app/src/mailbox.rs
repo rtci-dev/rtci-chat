@@ -382,8 +382,10 @@ impl SealedMailboxManager {
     ) {
         let blinded_hex = hex::encode(self.own_blinded_id(own_peer_id, store));
         let verifier_hex = hex::encode(self.own_verifier(own_peer_id, store).as_bytes());
+        let key_hex = hex::encode(self.ensure_own(store).mailbox_key.as_bytes());
         sig.send(ClientFrame::MailboxSetVerifiers {
             mailbox_id: blinded_hex,
+            mailbox_key: Some(key_hex),
             verifiers: vec![verifier_hex],
         });
     }
@@ -480,8 +482,10 @@ impl SealedMailboxManager {
     /// the existing WebSocket (`mailbox_fetch`, zero extra TCP connections).
     pub(crate) fn send_ws_fetch(&mut self, own_peer_id: &[u8; 32], store: &Store, sig: &SigHandle) {
         let blinded_hex = hex::encode(self.own_blinded_id(own_peer_id, store));
+        let key_hex = hex::encode(self.ensure_own(store).mailbox_key.as_bytes());
         sig.send(ClientFrame::MailboxFetch {
             mailbox_id: blinded_hex,
+            mailbox_key: Some(key_hex),
             drain: Some(false),
         });
     }
@@ -499,8 +503,10 @@ impl SealedMailboxManager {
             return;
         }
         let blinded_hex = hex::encode(self.own_blinded_id(own_peer_id, store));
+        let key_hex = hex::encode(self.ensure_own(store).mailbox_key.as_bytes());
         sig.send(ClientFrame::MailboxAck {
             mailbox_id: blinded_hex,
+            mailbox_key: Some(key_hex),
             receipt_ids: ids,
         });
     }

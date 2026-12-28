@@ -20,8 +20,10 @@ use rtci_chat_crypto::sealed_sender::{
     DeliveryAuthKey, DeliveryKeyPair, MailboxKey, SealedEnvelope, SenderCertificate,
 };
 use rtci_chat_mls::{DeviceTrustStore, MlsDevice};
-use rtci_chat_protocol::relay_auth::{RelayName, register_signable};
-use rtci_chat_relay_server::sfu::SfuRosterRequest;
+use rtci_chat_protocol::relay_auth::{
+    PeersAuthorization, PeersRequest, RelayName, register_signable,
+};
+use rtci_chat_relay_server::sfu::{SfuRosterRequest, encode_binary_sfu_rtp};
 use rtci_chat_sframe::{AUDIO_CONTEXT_ID, GroupMediaCipher, SFrameSuite};
 use rtci_chat_sfu::{
     AuthorizedRoster, DEFAULT_ADMISSION_TOKEN_TTL_SECS, RoomAdmissionToken, derive_room_id,
@@ -141,6 +143,21 @@ impl Relay {
     fn ws_url(&self) -> String {
         format!("ws://127.0.0.1:{}/ws", self.port)
     }
+
+    fn relay_name(&self) -> RelayName {
+        RelayName::parse(&format!("127.0.0.1:{}", self.port)).unwrap()
+    }
+}
+
+fn sign_auth(kp: &IdentityKeyPair, request: PeersRequest, relay: &Relay) -> String {
+    PeersAuthorization::sign(
+        request,
+        kp.public_key_bytes(),
+        now_secs(),
+        relay.relay_name(),
+        |m| kp.signing_key.sign(m).to_bytes(),
+    )
+    .to_header()
 }
 
 async fn connect_and_register(relay: &Relay, kp: &IdentityKeyPair) -> Ws {
@@ -239,7 +256,8 @@ async fn sfu_and_mailbox_are_gated_off_by_default() {
         .unwrap();
     assert_eq!(mbx_resp.status().as_u16(), 404);
 
-    // Relay profile without --sfu / RELAY_SFU=1: mailbox IS mounted, SFU stays 404!
+    // Relay profile without --sfu / RELAY_SFU=1: mailbox IS mounted (401 without owner auth,
+    // 200 with owner auth), SFU stays 404!
     let relay_no_sfu = Relay::start(&[], &[("SIGNALING_ONLY", "0")], None).await;
     let sfu_resp2 = http
         .post(format!(
@@ -253,7 +271,7 @@ async fn sfu_and_mailbox_are_gated_off_by_default() {
         .unwrap();
     assert_eq!(sfu_resp2.status().as_u16(), 404);
 
-    let mbx_resp2 = http
+    let mbx_unauth = http
         .get(format!(
             "{}/v1/mailbox/{dummy_id}",
             relay_no_sfu.base_http()
@@ -261,7 +279,24 @@ async fn sfu_and_mailbox_are_gated_off_by_default() {
         .send()
         .await
         .unwrap();
-    assert_eq!(mbx_resp2.status().as_u16(), 200);
+    assert_eq!(mbx_unauth.status().as_u16(), 401);
+
+    let owner = IdentityKeyPair::from_secret_bytes(&[0x99; 32]);
+    let owner_pid = owner.peer_id();
+    let owner_hex = hex::encode(owner_pid);
+    let mbx_auth = http
+        .get(format!(
+            "{}/v1/mailbox/{owner_hex}",
+            relay_no_sfu.base_http()
+        ))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            sign_auth(&owner, PeersRequest::MailboxFetch(owner_pid), &relay_no_sfu),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mbx_auth.status().as_u16(), 200);
 }
 
 #[tokio::test]
@@ -297,15 +332,33 @@ async fn sfu_opt_in_admits_forwards_ciphertext_untouched_and_evicts_on_removal()
     let room_id = derive_room_id(&group_a.group_id(), &[0xAB; 16]);
     let room_hex = hex::encode(room_id);
 
-    // Push zero-secret MLS roster via HTTP.
+    // Push zero-secret MLS roster via authenticated HTTP.
     let roster = AuthorizedRoster::from_mls_group(&group_a).unwrap();
     let roster_req = SfuRosterRequest::from_roster(&roster);
+
+    // Unauthenticated roster push MUST be rejected (401).
+    let unauth_roster = http
+        .post(format!(
+            "{}/v1/sfu/rooms/{room_hex}/roster",
+            relay.base_http()
+        ))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_string(&roster_req).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_roster.status().as_u16(), 401);
+
     let resp = http
         .post(format!(
             "{}/v1/sfu/rooms/{room_hex}/roster",
             relay.base_http()
         ))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            reqwest::header::AUTHORIZATION,
+            sign_auth(&ak_a, PeersRequest::SfuRoster(room_id), &relay),
+        )
         .body(serde_json::to_string(&roster_req).unwrap())
         .send()
         .await
@@ -360,18 +413,39 @@ async fn sfu_opt_in_admits_forwards_ciphertext_untouched_and_evicts_on_removal()
     let joined_a = recv_ws_type(&mut ws_a, "sfu_joined").await;
     let alice_pid = joined_a["participant_id"].as_str().unwrap().to_owned();
 
-    // Anti-replay: re-submitting tok_a over HTTP must be rejected (401)!
+    // Anti-replay: re-submitting tok_a over authenticated HTTP must be rejected (401)!
     let replay_resp = http
         .post(format!(
             "{}/v1/sfu/rooms/{room_hex}/join",
             relay.base_http()
         ))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            reqwest::header::AUTHORIZATION,
+            sign_auth(&ak_a, PeersRequest::SfuJoin(room_id), &relay),
+        )
         .body(json!({ "token_cbor_b64": BASE64.encode(tok_a.to_cbor().unwrap()) }).to_string())
         .send()
         .await
         .unwrap();
     assert_eq!(replay_resp.status().as_u16(), 401);
+
+    // Carol cannot submit Alice's leave or pause Alice's subscriptions over HTTP or WS!
+    let evil_leave_http = http
+        .post(format!(
+            "{}/v1/sfu/rooms/{room_hex}/leave",
+            relay.base_http()
+        ))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            reqwest::header::AUTHORIZATION,
+            sign_auth(&ak_c, PeersRequest::SfuLeave(room_id), &relay),
+        )
+        .body(json!({ "participant_id": alice_pid }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_leave_http.status().as_u16(), 403);
 
     ws_b.send(Message::Text(
         json!({
@@ -465,6 +539,59 @@ async fn sfu_opt_in_admits_forwards_ciphertext_untouched_and_evicts_on_removal()
     assert_eq!(&*dec_b.plaintext, plaintext);
     assert_eq!(&*dec_c.plaintext, plaintext);
 
+    // Security checks: Carol cannot inject RTP on Alice's track (JSON or binary SFU\x01),
+    // cannot kick Alice via sfu_leave, and cannot hijack roster with epoch = u64::MAX!
+    ws_c.send(Message::Text(
+        json!({
+            "type": "sfu_rtp",
+            "room_id": room_hex,
+            "track_id": "alice-audio",
+            "keyframe_start": true,
+            "payload": BASE64.encode(&raw_rtp),
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let err_rtp = recv_ws_type(&mut ws_c, "error").await;
+    assert_eq!(err_rtp["code"], "sfu_rtp_failed");
+
+    let forged_bin = encode_binary_sfu_rtp(&room_id, "alice-audio", "", true, &raw_rtp).unwrap();
+    ws_c.send(Message::Binary(forged_bin.into())).await.unwrap();
+    let err_bin = recv_ws_type(&mut ws_c, "error").await;
+    assert_eq!(err_bin["code"], "sfu_rtp_failed");
+
+    ws_c.send(Message::Text(
+        json!({
+            "type": "sfu_leave",
+            "room_id": room_hex,
+            "participant_id": alice_pid,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let err_leave = recv_ws_type(&mut ws_c, "error").await;
+    assert_eq!(err_leave["code"], "sfu_forbidden");
+
+    ws_c.send(Message::Text(
+        json!({
+            "type": "sfu_roster",
+            "room_id": room_hex,
+            "group_id": roster_req.group_id,
+            "epoch": u64::MAX,
+            "members": roster_req.members,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let err_epoch = recv_ws_type(&mut ws_c, "error").await;
+    assert_eq!(err_epoch["code"], "sfu_roster_failed");
+
     // Remove Carol in MLS -> push updated roster over WS -> Carol is immediately evicted!
     let rm = group_a.remove_peer(&ak_c.peer_id()).unwrap();
     group_b.process_commit(&rm.commit_bytes, t_now + 1).unwrap();
@@ -540,13 +667,51 @@ async fn sealed_mailbox_http_auth_two_phase_ack_and_encrypted_persistence() {
         )
         .await;
 
-        // Register verifier digest on Bob's blinded mailbox.
+        let bob_mbx_key_hex = hex::encode(bob_mbx_key.as_bytes());
+
+        // Negative security tests: unauthenticated and non-owner (even a contact holding
+        // bob_mbx_key!) MUST NOT overwrite verifiers, drain, or ack Bob's mailbox!
+        let unauth_put = http
+            .put(format!(
+                "{}/v1/mailbox/{blinded_hex}/verifiers",
+                relay.base_http()
+            ))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(json!({ "verifiers": [verifier_hex] }).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_put.status().as_u16(), 401);
+
+        let alice_put_steal = http
+            .put(format!(
+                "{}/v1/mailbox/{blinded_hex}/verifiers",
+                relay.base_http()
+            ))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(
+                reqwest::header::AUTHORIZATION,
+                sign_auth(&ak_alice, PeersRequest::MailboxVerifiers(blinded), &relay),
+            )
+            .header("X-Mailbox-Key", &bob_mbx_key_hex)
+            .body(json!({ "verifiers": [] }).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_put_steal.status().as_u16(), 403);
+
+        // Register verifier digest on Bob's blinded mailbox with Bob's owner proof.
         let put_v = http
             .put(format!(
                 "{}/v1/mailbox/{blinded_hex}/verifiers",
                 relay.base_http()
             ))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(
+                reqwest::header::AUTHORIZATION,
+                sign_auth(&ak_bob, PeersRequest::MailboxVerifiers(blinded), &relay),
+            )
+            .header("X-Mailbox-Key", &bob_mbx_key_hex)
             .body(json!({ "verifiers": [verifier_hex] }).to_string())
             .send()
             .await
@@ -595,9 +760,47 @@ async fn sealed_mailbox_http_auth_two_phase_ack_and_encrypted_persistence() {
             assert_eq!(ok.status().as_u16(), 202);
         }
 
-        // Two-phase peek does NOT delete yet.
+        // Alice (holding bob_mbx_key) MUST NOT drain or ack Bob's mailbox (403 on HTTP, error on WS)!
+        let alice_drain = http
+            .get(format!(
+                "{}/v1/mailbox/{blinded_hex}?drain=1",
+                relay.base_http()
+            ))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                sign_auth(&ak_alice, PeersRequest::MailboxFetch(blinded), &relay),
+            )
+            .header("X-Mailbox-Key", &bob_mbx_key_hex)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_drain.status().as_u16(), 403);
+
+        let mut ws_alice = connect_and_register(&relay, &ak_alice).await;
+        ws_alice
+            .send(Message::Text(
+                json!({
+                    "type": "mailbox_fetch",
+                    "mailbox_id": blinded_hex,
+                    "mailbox_key": bob_mbx_key_hex,
+                    "drain": true,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let ws_err = recv_ws_type(&mut ws_alice, "error").await;
+        assert_eq!(ws_err["code"], "mailbox_unauthorized");
+
+        // Two-phase peek does NOT delete yet (authenticated as Bob).
         let peek1_txt = http
             .get(format!("{}/v1/mailbox/{blinded_hex}", relay.base_http()))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                sign_auth(&ak_bob, PeersRequest::MailboxFetch(blinded), &relay),
+            )
+            .header("X-Mailbox-Key", &bob_mbx_key_hex)
             .send()
             .await
             .unwrap()
@@ -608,13 +811,36 @@ async fn sealed_mailbox_http_auth_two_phase_ack_and_encrypted_persistence() {
         assert_eq!(peek1["envelopes"].as_array().unwrap().len(), 2);
         let id1 = peek1["envelopes"][0]["id"].as_u64().unwrap();
 
-        // ACK only the first receipt -> 1 remains!
+        // Alice cannot ACK Bob's receipt -> 403.
+        let alice_ack = http
+            .post(format!(
+                "{}/v1/mailbox/{blinded_hex}/ack",
+                relay.base_http()
+            ))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(
+                reqwest::header::AUTHORIZATION,
+                sign_auth(&ak_alice, PeersRequest::MailboxAck(blinded), &relay),
+            )
+            .header("X-Mailbox-Key", &bob_mbx_key_hex)
+            .body(json!({ "ids": [id1] }).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_ack.status().as_u16(), 403);
+
+        // Bob ACKs only the first receipt -> 1 remains!
         let ack1_txt = http
             .post(format!(
                 "{}/v1/mailbox/{blinded_hex}/ack",
                 relay.base_http()
             ))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(
+                reqwest::header::AUTHORIZATION,
+                sign_auth(&ak_bob, PeersRequest::MailboxAck(blinded), &relay),
+            )
+            .header("X-Mailbox-Key", &bob_mbx_key_hex)
             .body(json!({ "ids": [id1] }).to_string())
             .send()
             .await
@@ -638,12 +864,18 @@ async fn sealed_mailbox_http_auth_two_phase_ack_and_encrypted_persistence() {
             Some(dir.clone()),
         )
         .await;
+        let bob_mbx_key_hex = hex::encode(bob_mbx_key.as_bytes());
 
         let drained_txt = http
             .get(format!(
                 "{}/v1/mailbox/{blinded_hex}?drain=1",
                 relay2.base_http()
             ))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                sign_auth(&ak_bob, PeersRequest::MailboxFetch(blinded), &relay2),
+            )
+            .header("X-Mailbox-Key", &bob_mbx_key_hex)
             .send()
             .await
             .unwrap()
@@ -662,6 +894,11 @@ async fn sealed_mailbox_http_auth_two_phase_ack_and_encrypted_persistence() {
         // Mailbox is now completely empty.
         let empty_txt = http
             .get(format!("{}/v1/mailbox/{blinded_hex}", relay2.base_http()))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                sign_auth(&ak_bob, PeersRequest::MailboxFetch(blinded), &relay2),
+            )
+            .header("X-Mailbox-Key", &bob_mbx_key_hex)
             .send()
             .await
             .unwrap()
@@ -673,4 +910,98 @@ async fn sealed_mailbox_http_auth_two_phase_ack_and_encrypted_persistence() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cors_defaults_to_same_origin_and_telemetry_is_rate_limited() {
+    let relay = Relay::start(&[], &[("SIGNALING_ONLY", "0")], None).await;
+    let http = http_client();
+
+    // Default CORS when CORS_ORIGINS is unset MUST NOT emit Access-Control-Allow-Origin.
+    let health = http
+        .get(format!("{}/health", relay.base_http()))
+        .header(reqwest::header::ORIGIN, "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status().as_u16(), 200);
+    assert!(
+        health
+            .headers()
+            .get(reqwest::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none(),
+        "default CORS must not allow arbitrary origins"
+    );
+
+    // /telemetry enforces per-IP rate limiting (30/min -> 31st request gets 429).
+    let mut saw_429 = false;
+    for _ in 0..35 {
+        let resp = http
+            .post(format!("{}/telemetry", relay.base_http()))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(r#"{"ts":1,"events":[]}"#)
+            .send()
+            .await
+            .unwrap();
+        if resp.status().as_u16() == 429 {
+            saw_429 = true;
+            break;
+        }
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+    assert!(saw_429, "/telemetry must rate-limit excessive requests");
+}
+
+#[cfg(feature = "analytics")]
+#[tokio::test]
+async fn stats_endpoint_requires_admin_token() {
+    let http = http_client();
+
+    // Without ADMIN_TOKEN set, /stats fails closed with 404.
+    let relay_no_admin = Relay::start(
+        &[],
+        &[("SIGNALING_ONLY", "0"), ("RTCI_CHAT_ANALYTICS", "1")],
+        None,
+    )
+    .await;
+    let r = http
+        .get(format!("{}/stats", relay_no_admin.base_http()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 404);
+
+    // With ADMIN_TOKEN set, missing/wrong token -> 403, valid Bearer token -> 200.
+    let relay_admin = Relay::start(
+        &[],
+        &[
+            ("SIGNALING_ONLY", "0"),
+            ("RTCI_CHAT_ANALYTICS", "1"),
+            ("ADMIN_TOKEN", "s3cr3t-stats-token"),
+        ],
+        None,
+    )
+    .await;
+    let missing = http
+        .get(format!("{}/stats", relay_admin.base_http()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status().as_u16(), 403);
+
+    let wrong = http
+        .get(format!("{}/stats", relay_admin.base_http()))
+        .header(reqwest::header::AUTHORIZATION, "Bearer wrong-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status().as_u16(), 403);
+
+    let ok = http
+        .get(format!("{}/stats", relay_admin.base_http()))
+        .header(reqwest::header::AUTHORIZATION, "Bearer s3cr3t-stats-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status().as_u16(), 200);
 }

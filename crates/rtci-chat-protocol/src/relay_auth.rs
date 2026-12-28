@@ -302,7 +302,7 @@ pub fn register_signable(
     buf
 }
 
-/// What an authenticated `/peers/*` request asks for.
+/// What an authenticated `/peers/*` or relay API request asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeersRequest {
     /// `GET /peers/presence`.
@@ -312,39 +312,67 @@ pub enum PeersRequest {
     /// `GET /turn-credentials` on a relay-profile relay (RCP-001 §10.5, MUST-092): TURN
     /// credentials are issued only to a registered peer that signs for them.
     TurnCredentials,
+    /// `POST /v1/mls/key-packages` for `peer_id` (caller must own `peer_id`).
+    MlsKeyPackagesUpload(PeerId),
+    /// `GET /v1/mls/key-packages/{peer_id}`.
+    MlsKeyPackagesFetch(PeerId),
+    /// `POST /v1/mls/groups/{group_id}/commit`.
+    MlsCommit([u8; 32]),
+    /// `GET /v1/mls/groups/{group_id}/commits`.
+    MlsCommitsFetch([u8; 32]),
+    /// `POST /v1/sfu/rooms/{room_id}/roster`.
+    SfuRoster([u8; 32]),
+    /// `POST /v1/sfu/rooms/{room_id}/join`.
+    SfuJoin([u8; 32]),
+    /// `POST /v1/sfu/rooms/{room_id}/leave`.
+    SfuLeave([u8; 32]),
+    /// `POST /v1/sfu/rooms/{room_id}/layers`.
+    SfuLayers([u8; 32]),
+    /// `POST /v1/sfu/rooms/{room_id}/subscriptions`.
+    SfuSubscription([u8; 32]),
+    /// `GET /v1/mailbox/{blinded_id}` (owner fetch/drain).
+    MailboxFetch([u8; 32]),
+    /// `POST /v1/mailbox/{blinded_id}/ack` (owner receipt acknowledgement).
+    MailboxAck([u8; 32]),
+    /// `PUT /v1/mailbox/{blinded_id}/verifiers` (owner verifier update).
+    MailboxVerifiers([u8; 32]),
 }
 
 /// The bytes signed for an authenticated request of the `RCP-Ed25519` scheme (RCP-008
-/// §10.8.1; RCP-001 §10.5 for kind `0x03`):
+/// §10.8.1; RCP-001 §10.5 for kind `0x03`; relay MLS/SFU/Mailbox endpoints for `0x04..=0x0f`):
 ///
 /// ```text
 /// label      24  "RCP-008-peers-request-v1"
-/// kind        1  0x01 presence, 0x02 lookup, 0x03 turn-credentials
+/// kind        1  0x01 presence, 0x02 lookup, 0x03 turn-credentials,
+///                0x04..0x07 MLS DS, 0x08..0x0c SFU, 0x0d..0x0f Mailbox owner
 /// timestamp   8  Unix seconds, big-endian
-/// target     32  the PeerId looked up; 32 zero bytes otherwise
+/// target     32  the PeerId / group_id / room_id / blinded_id; 32 zero bytes otherwise
 /// name_len    2  big-endian length of name
 /// name        n  the canonical relay name the requester dialed
 /// ```
 pub fn peers_request_signable(request: PeersRequest, timestamp: u64, relay: &RelayName) -> Vec<u8> {
     let mut buf = Vec::with_capacity(24 + 1 + 8 + 32 + 2 + relay.as_str().len());
     buf.extend_from_slice(PEERS_REQUEST_LABEL);
-    match request {
-        PeersRequest::Presence => {
-            buf.push(0x01);
-            buf.extend_from_slice(&timestamp.to_be_bytes());
-            buf.extend_from_slice(&[0u8; 32]);
-        }
-        PeersRequest::Lookup(target) => {
-            buf.push(0x02);
-            buf.extend_from_slice(&timestamp.to_be_bytes());
-            buf.extend_from_slice(&target.0);
-        }
-        PeersRequest::TurnCredentials => {
-            buf.push(0x03);
-            buf.extend_from_slice(&timestamp.to_be_bytes());
-            buf.extend_from_slice(&[0u8; 32]);
-        }
-    }
+    let (kind, target): (u8, [u8; 32]) = match request {
+        PeersRequest::Presence => (0x01, [0u8; 32]),
+        PeersRequest::Lookup(t) => (0x02, t.0),
+        PeersRequest::TurnCredentials => (0x03, [0u8; 32]),
+        PeersRequest::MlsKeyPackagesUpload(t) => (0x04, t.0),
+        PeersRequest::MlsKeyPackagesFetch(t) => (0x05, t.0),
+        PeersRequest::MlsCommit(t) => (0x06, t),
+        PeersRequest::MlsCommitsFetch(t) => (0x07, t),
+        PeersRequest::SfuRoster(t) => (0x08, t),
+        PeersRequest::SfuJoin(t) => (0x09, t),
+        PeersRequest::SfuLeave(t) => (0x0A, t),
+        PeersRequest::SfuLayers(t) => (0x0B, t),
+        PeersRequest::SfuSubscription(t) => (0x0C, t),
+        PeersRequest::MailboxFetch(t) => (0x0D, t),
+        PeersRequest::MailboxAck(t) => (0x0E, t),
+        PeersRequest::MailboxVerifiers(t) => (0x0F, t),
+    };
+    buf.push(kind);
+    buf.extend_from_slice(&timestamp.to_be_bytes());
+    buf.extend_from_slice(&target);
     push_name(&mut buf, relay);
     buf
 }
@@ -692,6 +720,48 @@ mod tests {
             good.replace("sig=22", "sig=2"),
         ] {
             assert!(PeersAuthorization::parse_header(&bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn relay_api_request_kinds_are_domain_separated() {
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let relay = name("relay.example:443");
+        let id = [0x55u8; 32];
+        let all = [
+            PeersRequest::Presence,
+            PeersRequest::Lookup(PeerId(id)),
+            PeersRequest::TurnCredentials,
+            PeersRequest::MlsKeyPackagesUpload(PeerId(id)),
+            PeersRequest::MlsKeyPackagesFetch(PeerId(id)),
+            PeersRequest::MlsCommit(id),
+            PeersRequest::MlsCommitsFetch(id),
+            PeersRequest::SfuRoster(id),
+            PeersRequest::SfuJoin(id),
+            PeersRequest::SfuLeave(id),
+            PeersRequest::SfuLayers(id),
+            PeersRequest::SfuSubscription(id),
+            PeersRequest::MailboxFetch(id),
+            PeersRequest::MailboxAck(id),
+            PeersRequest::MailboxVerifiers(id),
+        ];
+        for (i, &req) in all.iter().enumerate() {
+            let auth = PeersAuthorization::sign(
+                req,
+                sk.verifying_key().to_bytes(),
+                1_700_000_000,
+                relay.clone(),
+                |m| sk.sign(m).to_bytes(),
+            );
+            assert!(auth.verify(req));
+            for (j, &other) in all.iter().enumerate() {
+                if i != j {
+                    assert!(
+                        !auth.verify(other),
+                        "signature for {req:?} must not verify for {other:?}"
+                    );
+                }
+            }
         }
     }
 }

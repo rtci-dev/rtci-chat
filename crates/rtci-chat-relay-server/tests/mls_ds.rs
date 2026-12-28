@@ -4,17 +4,40 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::{SinkExt, StreamExt};
-use rtci_chat_protocol::relay_auth::{RelayName, register_signable};
+use rtci_chat_protocol::address::PeerId;
+use rtci_chat_protocol::relay_auth::{
+    PeersAuthorization, PeersRequest, RelayName, register_signable,
+};
 use serde_json::{Value, json};
 use std::io::BufRead as _;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn sign_peers_auth(id: &Identity, request: PeersRequest, relay_name: &str) -> String {
+    use ed25519_dalek::Signer;
+    let rname = RelayName::parse(relay_name).unwrap();
+    PeersAuthorization::sign(
+        request,
+        id.key.verifying_key().to_bytes(),
+        now_secs(),
+        rname,
+        |m| id.key.sign(m).to_bytes(),
+    )
+    .to_header()
+}
 
 struct Relay {
     child: Child,
@@ -35,22 +58,32 @@ fn http_client() -> reqwest::Client {
     reqwest::Client::new()
 }
 
-async fn post_json(http: &reqwest::Client, url: String, body: &Value) -> (u16, Value) {
-    let resp = http
+async fn post_json(
+    http: &reqwest::Client,
+    url: String,
+    body: &Value,
+    auth: Option<&str>,
+) -> (u16, Value) {
+    let mut req = http
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::to_string(body).unwrap())
-        .send()
-        .await
-        .unwrap();
+        .body(serde_json::to_string(body).unwrap());
+    if let Some(h) = auth {
+        req = req.header(reqwest::header::AUTHORIZATION, h);
+    }
+    let resp = req.send().await.unwrap();
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap();
     let val = serde_json::from_str(&text).unwrap_or(Value::Null);
     (status, val)
 }
 
-async fn get_json(http: &reqwest::Client, url: String) -> (u16, Value) {
-    let resp = http.get(url).send().await.unwrap();
+async fn get_json(http: &reqwest::Client, url: String, auth: Option<&str>) -> (u16, Value) {
+    let mut req = http.get(url);
+    if let Some(h) = auth {
+        req = req.header(reqwest::header::AUTHORIZATION, h);
+    }
+    let resp = req.send().await.unwrap();
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap();
     let val = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -138,14 +171,20 @@ impl Relay {
 struct Identity {
     key: ed25519_dalek::SigningKey,
     peer_id: String,
+    peer_id_bytes: PeerId,
 }
 
 impl Identity {
     fn new() -> Self {
         use sha2::{Digest, Sha256};
         let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-        let peer_id = hex::encode(Sha256::digest(key.verifying_key().to_bytes()));
-        Self { key, peer_id }
+        let bytes: [u8; 32] = Sha256::digest(key.verifying_key().to_bytes()).into();
+        let peer_id = hex::encode(bytes);
+        Self {
+            key,
+            peer_id,
+            peer_id_bytes: PeerId(bytes),
+        }
     }
 }
 
@@ -219,11 +258,23 @@ async fn key_package_single_use_commit_conflict_catchup_and_opaque_ws_fanout() {
     let alice = Identity::new();
     let bob = Identity::new();
     let dev_bob = hex::encode([0xbb; 32]);
-    let group_id = hex::encode([0x42; 32]);
+    let group_id_bytes = [0x42; 32];
+    let group_id = hex::encode(group_id_bytes);
+    let rname = relay.name();
 
-    // 1. Upload two opaque KeyPackages for Bob's device; verify single-use pop semantics.
+    // Alice registers over WS so she is an authenticated registered peer on the relay;
+    // Bob remains offline until step 4 to exercise offline Welcome buffering.
+    let mut ws_alice = register_peer(&relay, &alice).await;
+
+    // 1. Upload two opaque KeyPackages for Bob's device with Bob's own PeersAuthorization;
+    //    verify single-use pop semantics by registered peer Alice.
     let kp1 = BASE64.encode(b"opaque-kp-1-no-plaintext-structure-needed");
     let kp2 = BASE64.encode(b"opaque-kp-2");
+    let bob_up_auth = sign_peers_auth(
+        &bob,
+        PeersRequest::MlsKeyPackagesUpload(bob.peer_id_bytes),
+        &rname,
+    );
     let (up_status, up_body) = post_json(
         &http,
         relay.http("/v1/mls/key-packages"),
@@ -232,14 +283,21 @@ async fn key_package_single_use_commit_conflict_catchup_and_opaque_ws_fanout() {
             "device_id": dev_bob,
             "key_packages": [kp1, kp2],
         }),
+        Some(&bob_up_auth),
     )
     .await;
     assert_eq!(up_status, 200);
     assert_eq!(up_body["stored"], 2);
 
+    let alice_kp_auth = sign_peers_auth(
+        &alice,
+        PeersRequest::MlsKeyPackagesFetch(bob.peer_id_bytes),
+        &rname,
+    );
     let (s1, pop1) = get_json(
         &http,
         relay.http(&format!("/v1/mls/key-packages/{}", bob.peer_id)),
+        Some(&alice_kp_auth),
     )
     .await;
     assert_eq!(s1, 200);
@@ -249,6 +307,7 @@ async fn key_package_single_use_commit_conflict_catchup_and_opaque_ws_fanout() {
     let (_, pop2) = get_json(
         &http,
         relay.http(&format!("/v1/mls/key-packages/{}", bob.peer_id)),
+        Some(&alice_kp_auth),
     )
     .await;
     assert_eq!(pop2["key_packages"].as_array().unwrap().len(), 1);
@@ -257,6 +316,7 @@ async fn key_package_single_use_commit_conflict_catchup_and_opaque_ws_fanout() {
     let (_, pop3) = get_json(
         &http,
         relay.http(&format!("/v1/mls/key-packages/{}", bob.peer_id)),
+        Some(&alice_kp_auth),
     )
     .await;
     assert!(pop3["key_packages"].as_array().unwrap().is_empty());
@@ -265,6 +325,8 @@ async fn key_package_single_use_commit_conflict_catchup_and_opaque_ws_fanout() {
     let commit0_a = BASE64.encode(b"opaque-commit-epoch-0-winner");
     let commit0_b = BASE64.encode(b"opaque-commit-epoch-0-loser");
     let welcome0 = BASE64.encode(b"opaque-welcome-for-offline-bob");
+    let alice_commit_auth =
+        sign_peers_auth(&alice, PeersRequest::MlsCommit(group_id_bytes), &rname);
 
     let (r1_status, r1_body) = post_json(
         &http,
@@ -275,6 +337,7 @@ async fn key_package_single_use_commit_conflict_catchup_and_opaque_ws_fanout() {
             "welcome": welcome0,
             "welcome_targets": [{ "peer_id": bob.peer_id }],
         }),
+        Some(&alice_commit_auth),
     )
     .await;
     assert_eq!(r1_status, 200);
@@ -287,15 +350,22 @@ async fn key_package_single_use_commit_conflict_catchup_and_opaque_ws_fanout() {
             "epoch": 0,
             "commit": commit0_b,
         }),
+        Some(&alice_commit_auth),
     )
     .await;
     assert_eq!(r2_status, 409);
     assert_eq!(r2_body["current_epoch"], 1);
 
     // 3. Catch-up endpoint returns the canonical commit for since_epoch=0.
+    let alice_fetch_commits_auth = sign_peers_auth(
+        &alice,
+        PeersRequest::MlsCommitsFetch(group_id_bytes),
+        &rname,
+    );
     let (cu_status, catchup) = get_json(
         &http,
         relay.http(&format!("/v1/mls/groups/{group_id}/commits?since_epoch=0")),
+        Some(&alice_fetch_commits_auth),
     )
     .await;
     assert_eq!(cu_status, 200);
@@ -313,7 +383,6 @@ async fn key_package_single_use_commit_conflict_catchup_and_opaque_ws_fanout() {
     assert_eq!(w["payload"], welcome0);
 
     // 5. Alice & Bob subscribe to the group and exchange opaque WS mls_commit and mls_app frames.
-    let mut ws_alice = register_peer(&relay, &alice).await;
     send(
         &mut ws_alice,
         json!({"type": "mls_subscribe", "group_id": group_id}),
@@ -382,6 +451,133 @@ async fn key_package_single_use_commit_conflict_catchup_and_opaque_ws_fanout() {
         .expect("mls_commit fanout");
     assert_eq!(bob_commit["epoch"], 1);
     assert_eq!(bob_commit["payload"], commit1);
+}
+
+#[tokio::test]
+async fn mls_ds_rejects_unauthenticated_impersonating_and_unregistered_requests() {
+    let relay = Relay::start(&[("SIGNALING_ONLY", "0")]).await;
+    let http = http_client();
+    let rname = relay.name();
+
+    let alice = Identity::new();
+    let bob = Identity::new();
+    let outsider = Identity::new();
+    let dev_bob = hex::encode([0xbb; 32]);
+    let group_id_bytes = [0x99; 32];
+    let group_id = hex::encode(group_id_bytes);
+    let kp = BASE64.encode(b"opaque-kp");
+    let commit = BASE64.encode(b"opaque-commit");
+
+    // 1. Unauthenticated HTTP requests are all rejected with 401.
+    let (s, _) = post_json(
+        &http,
+        relay.http("/v1/mls/key-packages"),
+        &json!({
+            "peer_id": bob.peer_id,
+            "device_id": dev_bob,
+            "key_packages": [kp],
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s, 401);
+
+    let (s, _) = get_json(
+        &http,
+        relay.http(&format!("/v1/mls/key-packages/{}", bob.peer_id)),
+        None,
+    )
+    .await;
+    assert_eq!(s, 401);
+
+    let (s, _) = post_json(
+        &http,
+        relay.http(&format!("/v1/mls/groups/{group_id}/commit")),
+        &json!({ "epoch": 0, "commit": commit }),
+        None,
+    )
+    .await;
+    assert_eq!(s, 401);
+
+    let (s, _) = get_json(
+        &http,
+        relay.http(&format!("/v1/mls/groups/{group_id}/commits?since_epoch=0")),
+        None,
+    )
+    .await;
+    assert_eq!(s, 401);
+
+    // 2. Impersonation: Alice (even when registered!) cannot upload KeyPackages for Bob's peer_id -> 403.
+    let _ws_alice = register_peer(&relay, &alice).await;
+    let alice_impersonating_bob = sign_peers_auth(
+        &alice,
+        PeersRequest::MlsKeyPackagesUpload(bob.peer_id_bytes),
+        &rname,
+    );
+    let (s, _) = post_json(
+        &http,
+        relay.http("/v1/mls/key-packages"),
+        &json!({
+            "peer_id": bob.peer_id,
+            "device_id": dev_bob,
+            "key_packages": [kp],
+        }),
+        Some(&alice_impersonating_bob),
+    )
+    .await;
+    assert_eq!(s, 403);
+
+    // 3. Unregistered outsider with valid Ed25519 signature gets 403 on fetch / commit / commits.
+    let out_fetch_kp = sign_peers_auth(
+        &outsider,
+        PeersRequest::MlsKeyPackagesFetch(bob.peer_id_bytes),
+        &rname,
+    );
+    let (s, _) = get_json(
+        &http,
+        relay.http(&format!("/v1/mls/key-packages/{}", bob.peer_id)),
+        Some(&out_fetch_kp),
+    )
+    .await;
+    assert_eq!(s, 403);
+
+    let out_commit = sign_peers_auth(&outsider, PeersRequest::MlsCommit(group_id_bytes), &rname);
+    let (s, _) = post_json(
+        &http,
+        relay.http(&format!("/v1/mls/groups/{group_id}/commit")),
+        &json!({ "epoch": 0, "commit": commit }),
+        Some(&out_commit),
+    )
+    .await;
+    assert_eq!(s, 403);
+
+    let out_commits = sign_peers_auth(
+        &outsider,
+        PeersRequest::MlsCommitsFetch(group_id_bytes),
+        &rname,
+    );
+    let (s, _) = get_json(
+        &http,
+        relay.http(&format!("/v1/mls/groups/{group_id}/commits?since_epoch=0")),
+        Some(&out_commits),
+    )
+    .await;
+    assert_eq!(s, 403);
+
+    // 4. Unregistered WebSocket cannot send mls_subscribe, mls_commit, mls_app, or mls_proposal.
+    let mut ws_unauth = relay.ws().await;
+    for frame in [
+        json!({"type": "mls_subscribe", "group_id": group_id}),
+        json!({"type": "mls_commit", "group_id": group_id, "epoch": 0, "payload": commit}),
+        json!({"type": "mls_app", "group_id": group_id, "epoch": 0, "payload": commit}),
+        json!({"type": "mls_proposal", "group_id": group_id, "epoch": 0, "payload": commit}),
+    ] {
+        send(&mut ws_unauth, frame).await;
+        let err = recv_type(&mut ws_unauth, "error", 3000)
+            .await
+            .expect("error for unregistered WS MLS frame");
+        assert_eq!(err["code"], "not_registered");
+    }
 }
 
 #[tokio::test]

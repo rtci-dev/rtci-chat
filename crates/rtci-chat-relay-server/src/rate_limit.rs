@@ -26,6 +26,22 @@ pub const PUSH_RATE_WINDOW_SECS: u64 = 60;
 pub const LOOKUP_RATE_LIMIT: u32 = 10;
 pub const LOOKUP_RATE_WINDOW_SECS: u64 = 1;
 
+/// Per-IP rate limiter for MLS Delivery Service HTTP routes.
+pub const MLS_HTTP_RATE_LIMIT: u32 = 120;
+pub const MLS_HTTP_RATE_WINDOW_SECS: u64 = 60;
+
+/// Per-IP rate limiter for SFU HTTP routes.
+pub const SFU_HTTP_RATE_LIMIT: u32 = 120;
+pub const SFU_HTTP_RATE_WINDOW_SECS: u64 = 60;
+
+/// Per-IP rate limiter for POST /telemetry.
+pub const TELEMETRY_RATE_LIMIT: u32 = 30;
+pub const TELEMETRY_RATE_WINDOW_SECS: u64 = 60;
+
+/// Per-IP rate limiter for authenticated mailbox owner HTTP routes.
+pub const MAILBOX_OWNER_RATE_LIMIT: u32 = 120;
+pub const MAILBOX_OWNER_RATE_WINDOW_SECS: u64 = 60;
+
 /// Keys one limiter tracks at most (review L-6, production-readiness N5): a flood of
 /// distinct addresses (IPv6 is keyed on the /64, still plenty) cannot grow the map without
 /// bound between the periodic cleanups. Past the cap, expired entries go first, then an
@@ -100,6 +116,9 @@ pub type ConnRateLimiter = Arc<RateLimiter<std::net::IpAddr>>;
 pub type MsgRateLimiter = Arc<RateLimiter<String>>;
 pub type PushRateLimiter = Arc<RateLimiter<std::net::IpAddr>>;
 pub type LookupRateLimiter = Arc<RateLimiter<std::net::IpAddr>>;
+pub type MlsRateLimiter = Arc<RateLimiter<std::net::IpAddr>>;
+pub type SfuRateLimiter = Arc<RateLimiter<std::net::IpAddr>>;
+pub type TelemetryRateLimiter = Arc<RateLimiter<std::net::IpAddr>>;
 
 #[cfg(test)]
 mod tests {

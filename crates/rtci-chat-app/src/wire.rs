@@ -245,17 +245,23 @@ pub enum ClientFrame {
     /// Register `DeliveryAuthVerifier` digests for our blinded mailbox over existing WS (RCP-016).
     MailboxSetVerifiers {
         mailbox_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mailbox_key: Option<String>,
         verifiers: Vec<String>,
     },
     /// Fetch queued sealed envelopes from our blinded mailbox over existing WS (RCP-016).
     MailboxFetch {
         mailbox_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        mailbox_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         drain: Option<bool>,
     },
     /// Acknowledge and zeroize persisted sealed mailbox receipts over existing WS (RCP-016).
     MailboxAck {
         mailbox_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mailbox_key: Option<String>,
         receipt_ids: Vec<u64>,
     },
     /// Push a zero-secret MLS authorized roster to an opt-in SFU room (RCP-013).

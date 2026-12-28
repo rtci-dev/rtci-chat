@@ -44,7 +44,7 @@ These are non-negotiable and must be maintained in every change:
 - Use latest stable versions of all dependencies
 - No C dependencies for end-to-end cryptography (see invariant 6 for the engine's transport crypto)
 - Licences: permissive only (MIT, Apache-2.0, BSD, ISC, Zlib, ...). No GPL / LGPL / AGPL, ever; MPL-2.0 only for the crates `deny.toml` names. `cargo-deny` enforces it in CI
-- The realtime engine is `rtci` from crates.io (formerly `rtc`; repository `Brainwires/rtci`, formerly `Brainwires/webrtc-rs-rtc`), with its socket driver `rtci-stream-driver` at the same version, a released version in the root `Cargo.toml`, pinned by exact version in `Cargo.lock` (both workspaces); never a git branch. RTCI Chat never carries engine patches: fixes land in the engine with a release first
+- The realtime engine is `rtci` from crates.io (formerly `rtc`; repository `rtci-dev/rtci`, formerly `Brainwires/rtci` / `Brainwires/webrtc-rs-rtc`), with its socket driver `rtci-stream-driver` at the same version, a released version in the root `Cargo.toml`, pinned by exact version in `Cargo.lock` (both workspaces); never a git branch. RTCI Chat never carries engine patches: fixes land in the engine with a release first
 - GPUI is pinned exactly (`gpui-pre`, `gpui-component`) in `apps/desktop/Cargo.toml` with `Cargo.lock` committed; upgrades are their own change
 - `rtci-chat-crypto`, `rtci-chat-protocol` and `rtci-chat-transfer` must remain WASM-compatible (no tokio dependency)
 - Prefer audited, well-maintained crates from established projects (dalek-cryptography, RustCrypto)

@@ -6,7 +6,7 @@ use rtci_chat_relay_server::devices::{DeviceSlot, Registry, RegistryError, Revoc
 use rtci_chat_relay_server::frames::{IncomingMessage, MlsWelcomeTarget, OutgoingMessage};
 use rtci_chat_relay_server::mailbox::{
     MAILBOX_SUBMIT_PER_MINUTE_PER_IP, MailboxEnvelopeJson, MailboxState, mailbox_router,
-    open_mailbox_store_from_env, parse_verifiers, unix_now_ms,
+    open_mailbox_store_from_env, parse_verifiers, unix_now_ms, verify_mailbox_owner,
 };
 use rtci_chat_relay_server::mls_ds::{
     CommitConflictResponse, CommitEntryJson, FetchCommitsResponse, FetchKeyPackagesResponse,
@@ -23,13 +23,17 @@ use rtci_chat_relay_server::policy::{
     TOKEN_ISSUE_PER_MINUTE_PER_IP, WatchRegistry,
 };
 use rtci_chat_relay_server::rate_limit::{
-    ConnRateLimiter, LOOKUP_RATE_LIMIT, LOOKUP_RATE_WINDOW_SECS, LookupRateLimiter, MSG_RATE_LIMIT,
-    MSG_RATE_WINDOW_SECS, MsgRateLimiter, PUSH_RATE_LIMIT, PUSH_RATE_WINDOW_SECS, PushRateLimiter,
-    RateLimiter, WS_CONN_RATE_WINDOW_SECS,
+    ConnRateLimiter, LOOKUP_RATE_LIMIT, LOOKUP_RATE_WINDOW_SECS, LookupRateLimiter,
+    MAILBOX_OWNER_RATE_LIMIT, MAILBOX_OWNER_RATE_WINDOW_SECS, MLS_HTTP_RATE_LIMIT,
+    MLS_HTTP_RATE_WINDOW_SECS, MSG_RATE_LIMIT, MSG_RATE_WINDOW_SECS, MlsRateLimiter,
+    MsgRateLimiter, PUSH_RATE_LIMIT, PUSH_RATE_WINDOW_SECS, PushRateLimiter, RateLimiter,
+    SFU_HTTP_RATE_LIMIT, SFU_HTTP_RATE_WINDOW_SECS, SfuRateLimiter, TELEMETRY_RATE_LIMIT,
+    TELEMETRY_RATE_WINDOW_SECS, TelemetryRateLimiter, WS_CONN_RATE_WINDOW_SECS,
 };
 use rtci_chat_relay_server::sfu::{
-    SFU_BINARY_RTP_MAGIC, SfuForwardResult, SfuJoinRequest, SfuLayersRequest, SfuRosterRequest,
-    SfuService, decode_binary_sfu_rtp, encode_binary_sfu_rtp, sfu_router,
+    SFU_BINARY_RTP_MAGIC, SfuCaller, SfuForwardResult, SfuHttpState, SfuJoinRequest,
+    SfuLayersRequest, SfuRosterRequest, SfuService, decode_binary_sfu_rtp, encode_binary_sfu_rtp,
+    sfu_router,
 };
 use rtci_chat_relay_server::storage::{RelayMessageStore, SealedMailboxStore, StoreOutcome};
 use rtci_chat_relay_server::telemetry::{ClientStats, TelemetryBatch, handle_telemetry};
@@ -57,7 +61,10 @@ use rtci_chat_relay::bridge::{
     IP_LOG_SCRUBBER_INTERVAL_SECS, IpAuditLog,
 };
 use rtci_chat_relay::directory::{RelayDescriptor, RelayDirectory};
-use rtci_chat_relay::federation_codec::{CLOSE_OVERSIZE, CLOSE_UNKNOWN_TYPE, FEDERATION_LINK_PATH};
+use rtci_chat_relay::federation_codec::{
+    CLOSE_OVERSIZE, CLOSE_UNKNOWN_TYPE, FEDERATION_LINK_PATH, FRAME_LEN_PREFIX_BYTES,
+    MAX_FRAME_BYTES,
+};
 use rtci_chat_relay::presence::{PresenceAuthority, PresenceConfig, PresenceEntry};
 use rtci_chat_relay::tokens::{Suite, Token, TokenAuthority, TokenConfig};
 use serde::{Deserialize, Serialize};
@@ -532,6 +539,14 @@ impl PeersAccess {
     async fn is_registered_peer(&self, key: &[u8; 32]) -> bool {
         let peer_id = hex::encode(PeerId::from_public_key(key).0);
         self.peers.lock().await.is_online(&peer_id)
+    }
+
+    /// Whether `key` is either a registered account key OR a registered certified device key.
+    async fn is_registered_peer_or_device(&self, key: &[u8; 32]) -> bool {
+        let peer_id = hex::encode(PeerId::from_public_key(key).0);
+        let dev_id = rtci_chat_crypto::device::device_id(key);
+        let reg = self.peers.lock().await;
+        reg.is_online(&peer_id) || reg.is_device_online(&dev_id)
     }
 }
 
@@ -1120,12 +1135,171 @@ async fn handle_turn_credentials(
     }
 }
 
+/// Whether `ip` is a globally routable unicast address safe for outbound relay discovery.
+///
+/// Rejects loopback (`127.0.0.0/8`, `::1`), RFC 1918 private (`10/8`, `172.16/12`, `192.168/16`),
+/// link-local / cloud metadata (`169.254/16`, `fe80::/10`), unspecified (`0.0.0.0/8`, `::`),
+/// unique-local (`fc00::/7`), CGNAT (`100.64/10`), multicast, documentation, broadcast, reserved,
+/// and IPv4-mapped IPv6 addresses pointing into any of those IPv4 ranges.
+fn is_globally_routable_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_globally_routable_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_globally_routable_v4(mapped);
+            }
+            if v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+            {
+                return false;
+            }
+            let segs = v6.segments();
+            // Deprecated site-local fec0::/10
+            if (segs[0] & 0xffc0) == 0xfec0 {
+                return false;
+            }
+            // Documentation 2001:db8::/32
+            if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+                return false;
+            }
+            // Discard-only 100::/64
+            if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+fn is_globally_routable_v4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    if v4.is_unspecified()
+        || o[0] == 0 // 0.0.0.0/8 ("this network")
+        || v4.is_loopback() // 127.0.0.0/8
+        || v4.is_private() // 10/8, 172.16/12, 192.168/16
+        || v4.is_link_local() // 169.254/16 (incl. 169.254.169.254 metadata)
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_multicast()
+    {
+        return false;
+    }
+    // CGNAT 100.64.0.0/10
+    if o[0] == 100 && (o[1] & 0b1100_0000) == 64 {
+        return false;
+    }
+    // Benchmarking 198.18.0.0/15
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+        return false;
+    }
+    // IETF protocol assignments 192.0.0.0/24
+    if o[0] == 192 && o[1] == 0 && o[2] == 0 {
+        return false;
+    }
+    // Reserved 240.0.0.0/4
+    if o[0] >= 240 {
+        return false;
+    }
+    true
+}
+
+/// Validate an explicitly configured or discovered peer relay URL:
+/// - Scheme MUST be `https://` or `http://` (all other schemes rejected).
+/// - Authority MUST parse strictly via [`RelayName::from_url`] (rejects userinfo, escapes, etc.).
+/// - When `allow_non_global` is `false` (dynamic discovery), rejects `localhost`, `*.localhost`,
+///   `*.local`, `*.internal`, `metadata`, and any non-global IP literal.
+fn validate_peer_relay_url(raw: &str, allow_non_global: bool) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "https" && scheme_lower != "http" {
+        return None;
+    }
+    // Enforce strict URL authority syntax via RelayName.
+    let name = RelayName::from_url(trimmed).ok()?;
+    // Reject extra path/query/fragment segments on peer relay base URLs.
+    if rest.contains(['/', '?', '#']) {
+        return None;
+    }
+    if !allow_non_global {
+        if name.is_loopback() {
+            return None;
+        }
+        let host = name.as_str().rsplit_once(':')?.0;
+        if host == "localhost"
+            || host.ends_with(".localhost")
+            || host.ends_with(".local")
+            || host.ends_with(".internal")
+            || host == "metadata"
+        {
+            return None;
+        }
+        let unbracketed = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(ip) = unbracketed.parse::<IpAddr>()
+            && !is_globally_routable_ip(ip)
+        {
+            return None;
+        }
+    }
+    Some(format!("{scheme_lower}://{rest}"))
+}
+
+/// Build a discovered peer relay URL from a verified descriptor's socket address.
+/// Rejects non-global/loopback/private/link-local/metadata IPs and port 0, and prefers `https://`.
+fn discovered_peer_url_for_addr(addr: std::net::SocketAddr) -> Option<String> {
+    if addr.port() == 0 || !is_globally_routable_ip(addr.ip()) {
+        return None;
+    }
+    Some(format!("https://{addr}"))
+}
+
+/// Collect newly discovered peer relay URLs ONLY from descriptors already verified and stored in
+/// `dir` (after `dir.merge_descriptors(...)`), preferring `https://` over `http://` and capping
+/// the list at `MAX_DISCOVERED_PEERS`.
+fn merge_verified_discovered_peers(
+    dir: &RelayDirectory,
+    our_peer_id: &PeerId,
+    known_urls: &mut Vec<String>,
+) -> Vec<String> {
+    let mut added = Vec::new();
+    for desc in dir.descriptors().values() {
+        if desc.peer_id == *our_peer_id {
+            continue;
+        }
+        let Some(https_url) = discovered_peer_url_for_addr(desc.addr) else {
+            continue;
+        };
+        let http_equiv = format!("http://{}", desc.addr);
+        if known_urls.contains(&https_url) {
+            continue;
+        }
+        // Prefer https:// over an existing http:// entry for the same peer.
+        if let Some(slot) = known_urls.iter_mut().find(|u| *u == &http_equiv) {
+            *slot = https_url.clone();
+            added.push(https_url);
+            continue;
+        }
+        if known_urls.len() >= MAX_DISCOVERED_PEERS {
+            break;
+        }
+        known_urls.push(https_url.clone());
+        added.push(https_url);
+    }
+    added
+}
+
 /// Background task: periodically pull `/directory` from peer relays, merge,
 /// then push our directory to peers for bidirectional gossip propagation.
 ///
-/// Also performs dynamic peer discovery: when merging descriptors, newly
-/// discovered relay addresses are added to the peer URL list (capped at
-/// `MAX_DISCOVERED_PEERS`).
+/// Also performs dynamic peer discovery: ONLY after `dir.merge_descriptors(...)`
+/// verifies descriptor signatures, globally routable relay addresses are added to
+/// the peer URL list using `https://` (capped at `MAX_DISCOVERED_PEERS`).
 async fn relay_directory_sync(
     directory: Arc<Mutex<RelayDirectory>>,
     our_peer_id: PeerId,
@@ -1133,6 +1307,7 @@ async fn relay_directory_sync(
 ) {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         Ok(c) => c,
@@ -1182,29 +1357,19 @@ async fn relay_directory_sync(
                                     }
                                 };
 
-                            // Dynamic peer discovery: collect new relay addresses
-                            // before merging (we need the addrs from descriptors).
-                            let mut new_peer_urls: Vec<String> = Vec::new();
-                            {
-                                let known_urls = peer_relay_urls.lock().await;
-                                for desc in &descriptors {
-                                    if desc.peer_id == our_peer_id {
-                                        continue;
-                                    }
-                                    let candidate_url = format!("http://{}", desc.addr);
-                                    if known_urls.len() + new_peer_urls.len() < MAX_DISCOVERED_PEERS
-                                        && !known_urls.contains(&candidate_url)
-                                        && !new_peer_urls.contains(&candidate_url)
-                                    {
-                                        new_peer_urls.push(candidate_url);
-                                    }
-                                }
-                            }
-
-                            // Merge descriptors
-                            let mut dir = directory.lock().await;
-                            let merged = dir.merge_descriptors(descriptors, &our_peer_id, now);
-                            drop(dir);
+                            // Merge and cryptographically verify descriptors FIRST; only verified
+                            // descriptors in `dir` may contribute to dynamic peer discovery.
+                            let (merged, added_peers) = {
+                                let mut dir = directory.lock().await;
+                                let merged = dir.merge_descriptors(descriptors, &our_peer_id, now);
+                                let mut known_urls = peer_relay_urls.lock().await;
+                                let added = merge_verified_discovered_peers(
+                                    &dir,
+                                    &our_peer_id,
+                                    &mut known_urls,
+                                );
+                                (merged, added)
+                            };
 
                             if merged > 0 {
                                 tracing::info!(
@@ -1214,20 +1379,11 @@ async fn relay_directory_sync(
                                 );
                             }
 
-                            // Add discovered peers
-                            if !new_peer_urls.is_empty() {
-                                let mut known_urls = peer_relay_urls.lock().await;
-                                for new_url in new_peer_urls {
-                                    if known_urls.len() < MAX_DISCOVERED_PEERS
-                                        && !known_urls.contains(&new_url)
-                                    {
-                                        tracing::info!(
-                                            url = %new_url,
-                                            "Discovered new peer relay from directory"
-                                        );
-                                        known_urls.push(new_url);
-                                    }
-                                }
+                            for new_url in added_peers {
+                                tracing::info!(
+                                    url = %new_url,
+                                    "Discovered verified peer relay from directory"
+                                );
                             }
                         }
                         Err(e) => {
@@ -1713,14 +1869,26 @@ async fn main() {
     };
     let issue_limiter: IssueLimiter = Arc::new(RateLimiter::new(TOKEN_ISSUE_PER_MINUTE_PER_IP, 60));
 
-    // Parse peer relay URLs from PEER_RELAY_URLS env var (comma-separated)
+    // Parse peer relay URLs from PEER_RELAY_URLS env var (comma-separated, http(s) only)
     let peer_relay_urls: Arc<Mutex<Vec<String>>> = {
-        let urls: Vec<String> = std::env::var("PEER_RELAY_URLS")
+        let mut urls: Vec<String> = Vec::new();
+        for raw in std::env::var("PEER_RELAY_URLS")
             .unwrap_or_default()
             .split(',')
-            .map(|s| s.trim().to_string())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .collect();
+        {
+            match validate_peer_relay_url(raw, true) {
+                Some(valid) => {
+                    if !urls.contains(&valid) {
+                        urls.push(valid);
+                    }
+                }
+                None => {
+                    tracing::warn!(url = %raw, "Ignoring invalid PEER_RELAY_URLS entry (must be http:// or https://)");
+                }
+            }
+        }
         if !urls.is_empty() {
             info!(
                 "Configured {} peer relay URLs for directory sync",
@@ -1738,6 +1906,24 @@ async fn main() {
         Arc::new(RateLimiter::new(MSG_RATE_LIMIT, MSG_RATE_WINDOW_SECS));
     let push_rate_limiter: PushRateLimiter =
         Arc::new(RateLimiter::new(PUSH_RATE_LIMIT, PUSH_RATE_WINDOW_SECS));
+    let mls_rate_limiter: MlsRateLimiter = Arc::new(RateLimiter::new(
+        MLS_HTTP_RATE_LIMIT,
+        MLS_HTTP_RATE_WINDOW_SECS,
+    ));
+    let sfu_rate_limiter: SfuRateLimiter = Arc::new(RateLimiter::new(
+        SFU_HTTP_RATE_LIMIT,
+        SFU_HTTP_RATE_WINDOW_SECS,
+    ));
+    let telemetry_rate_limiter: TelemetryRateLimiter = Arc::new(RateLimiter::new(
+        TELEMETRY_RATE_LIMIT,
+        TELEMETRY_RATE_WINDOW_SECS,
+    ));
+    let mbx_submit_limiter: Arc<RateLimiter<IpAddr>> =
+        Arc::new(RateLimiter::new(MAILBOX_SUBMIT_PER_MINUTE_PER_IP, 60));
+    let mbx_owner_limiter: Arc<RateLimiter<IpAddr>> = Arc::new(RateLimiter::new(
+        MAILBOX_OWNER_RATE_LIMIT,
+        MAILBOX_OWNER_RATE_WINDOW_SECS,
+    ));
     let signal_limiter = Arc::new(SignalingLimiter::new(&policy));
     // Concurrent sockets per client IP and in total; registered PeerIds per
     // client IP.
@@ -1750,6 +1936,11 @@ async fn main() {
         let conn_rl = conn_rate_limiter.clone();
         let msg_rl = msg_rate_limiter.clone();
         let push_rl = push_rate_limiter.clone();
+        let mls_rl = mls_rate_limiter.clone();
+        let sfu_rl = sfu_rate_limiter.clone();
+        let tel_rl = telemetry_rate_limiter.clone();
+        let mbx_sub_rl = mbx_submit_limiter.clone();
+        let mbx_own_rl = mbx_owner_limiter.clone();
         let sig_rl = signal_limiter.clone();
         let issue_rl = issue_limiter.clone();
         tokio::spawn(async move {
@@ -1759,6 +1950,11 @@ async fn main() {
                 conn_rl.cleanup();
                 msg_rl.cleanup();
                 push_rl.cleanup();
+                mls_rl.cleanup();
+                sfu_rl.cleanup();
+                tel_rl.cleanup();
+                mbx_sub_rl.cleanup();
+                mbx_own_rl.cleanup();
                 sig_rl.cleanup();
                 issue_rl.cleanup();
             }
@@ -2140,6 +2336,7 @@ async fn main() {
     // register them at all (404): no federation link, telemetry,
     // endorsement, directory push or token minting.
     if let Some(ref ta) = token_authority {
+        const MAX_FEDERATION_WS_BYTES: usize = MAX_FRAME_BYTES + FRAME_LEN_PREFIX_BYTES;
         app = app
             .route(
                 FEDERATION_LINK_PATH,
@@ -2149,10 +2346,12 @@ async fn main() {
                     move |ws: WebSocketUpgrade,
                           connect_info: axum::extract::ConnectInfo<std::net::SocketAddr>| async move {
                         let peer_addr = connect_info.0;
-                        ws.on_upgrade(move |socket| {
-                            handle_federation_link(socket, peer_addr, endpoint, directory)
-                        })
-                        .into_response()
+                        ws.max_message_size(MAX_FEDERATION_WS_BYTES)
+                            .max_frame_size(MAX_FEDERATION_WS_BYTES)
+                            .on_upgrade(move |socket| {
+                                handle_federation_link(socket, peer_addr, endpoint, directory)
+                            })
+                            .into_response()
                     }
                 }),
             )
@@ -2160,9 +2359,20 @@ async fn main() {
                 "/telemetry",
                 post({
                     let client_stats = client_stats.clone();
-                    move |body: Json<TelemetryBatch>| {
+                    let tel_rl = telemetry_rate_limiter.clone();
+                    let tp = trusted_proxies.clone();
+                    move |headers: axum::http::HeaderMap,
+                          connect_info: axum::extract::ConnectInfo<std::net::SocketAddr>,
+                          body: Json<TelemetryBatch>| {
                         let client_stats = client_stats.clone();
-                        async move { handle_telemetry(client_stats, body).await }
+                        let tel_rl = tel_rl.clone();
+                        let client_ip = get_client_ip(connect_info.0.ip(), &headers, &tp);
+                        async move {
+                            if tel_rl.is_limited(&client_ip) {
+                                return StatusCode::TOO_MANY_REQUESTS.into_response();
+                            }
+                            handle_telemetry(client_stats, body).await.into_response()
+                        }
                     }
                 }),
             )
@@ -2214,15 +2424,28 @@ async fn main() {
     }
 
     // Opaque MLS Delivery Service endpoints (RCP-012 §6.3, relay profile only).
+    // All routes require `RCP-Ed25519` (`PeersAuthorization`) authentication and per-IP rate
+    // limiting; `POST /v1/mls/key-packages` proves ownership of `peer_id`.
     if let Some(ref ds) = mls_ds {
         app = app
             .route(
                 "/v1/mls/key-packages",
                 post({
                     let ds = ds.clone();
-                    move |body: Json<UploadKeyPackagesRequest>| {
+                    let access = peers_access.clone();
+                    let rl = mls_rate_limiter.clone();
+                    let tp = trusted_proxies.clone();
+                    move |headers: axum::http::HeaderMap,
+                          connect_info: axum::extract::ConnectInfo<std::net::SocketAddr>,
+                          body: Json<UploadKeyPackagesRequest>| {
                         let ds = ds.clone();
-                        async move { handle_mls_upload_key_packages(ds, body).await }
+                        let access = access.clone();
+                        let rl = rl.clone();
+                        let client_ip = get_client_ip(connect_info.0.ip(), &headers, &tp);
+                        async move {
+                            handle_mls_upload_key_packages(ds, access, rl, client_ip, headers, body)
+                                .await
+                        }
                     }
                 }),
             )
@@ -2230,9 +2453,22 @@ async fn main() {
                 "/v1/mls/key-packages/{peer_id}",
                 get({
                     let ds = ds.clone();
-                    move |Path(peer_id): Path<String>| {
+                    let access = peers_access.clone();
+                    let rl = mls_rate_limiter.clone();
+                    let tp = trusted_proxies.clone();
+                    move |Path(peer_id): Path<String>,
+                          headers: axum::http::HeaderMap,
+                          connect_info: axum::extract::ConnectInfo<std::net::SocketAddr>| {
                         let ds = ds.clone();
-                        async move { handle_mls_fetch_key_packages(ds, peer_id).await }
+                        let access = access.clone();
+                        let rl = rl.clone();
+                        let client_ip = get_client_ip(connect_info.0.ip(), &headers, &tp);
+                        async move {
+                            handle_mls_fetch_key_packages(
+                                ds, access, rl, client_ip, headers, peer_id,
+                            )
+                            .await
+                        }
                     }
                 }),
             )
@@ -2241,10 +2477,24 @@ async fn main() {
                 post({
                     let ds = ds.clone();
                     let peers = peers.clone();
-                    move |Path(group_id): Path<String>, body: Json<SubmitCommitRequest>| {
+                    let access = peers_access.clone();
+                    let rl = mls_rate_limiter.clone();
+                    let tp = trusted_proxies.clone();
+                    move |Path(group_id): Path<String>,
+                          headers: axum::http::HeaderMap,
+                          connect_info: axum::extract::ConnectInfo<std::net::SocketAddr>,
+                          body: Json<SubmitCommitRequest>| {
                         let ds = ds.clone();
                         let peers = peers.clone();
-                        async move { handle_mls_submit_commit(ds, peers, group_id, body).await }
+                        let access = access.clone();
+                        let rl = rl.clone();
+                        let client_ip = get_client_ip(connect_info.0.ip(), &headers, &tp);
+                        async move {
+                            handle_mls_submit_commit(
+                                ds, peers, access, rl, client_ip, headers, group_id, body,
+                            )
+                            .await
+                        }
                     }
                 }),
             )
@@ -2252,9 +2502,23 @@ async fn main() {
                 "/v1/mls/groups/{group_id}/commits",
                 get({
                     let ds = ds.clone();
-                    move |Path(group_id): Path<String>, query: Query<HashMap<String, String>>| {
+                    let access = peers_access.clone();
+                    let rl = mls_rate_limiter.clone();
+                    let tp = trusted_proxies.clone();
+                    move |Path(group_id): Path<String>,
+                          headers: axum::http::HeaderMap,
+                          connect_info: axum::extract::ConnectInfo<std::net::SocketAddr>,
+                          query: Query<HashMap<String, String>>| {
                         let ds = ds.clone();
-                        async move { handle_mls_fetch_commits(ds, group_id, query).await }
+                        let access = access.clone();
+                        let rl = rl.clone();
+                        let client_ip = get_client_ip(connect_info.0.ip(), &headers, &tp);
+                        async move {
+                            handle_mls_fetch_commits(
+                                ds, access, rl, client_ip, headers, group_id, query,
+                            )
+                            .await
+                        }
                     }
                 }),
             );
@@ -2262,35 +2526,45 @@ async fn main() {
 
     // Hardened RCP-016 Sealed Sender Mailbox endpoints (relay profile only).
     if let Some(ref mbx) = sealed_mailbox {
-        let mbx_limiter = Arc::new(RateLimiter::new(MAILBOX_SUBMIT_PER_MINUTE_PER_IP, 60));
         app = app.merge(mailbox_router(MailboxState::new(
             mbx.clone(),
-            mbx_limiter,
+            mbx_submit_limiter.clone(),
+            mbx_owner_limiter.clone(),
+            relay_names.clone(),
             trusted_proxies.clone(),
         )));
     }
 
     // Opt-in RCP-013 zero-plaintext SFU endpoints (--sfu / RELAY_SFU=1 only).
     if let Some(ref sfu) = sfu_service {
-        app = app.merge(sfu_router(sfu.clone()));
+        app = app.merge(sfu_router(SfuHttpState::new(
+            sfu.clone(),
+            relay_names.clone(),
+            sfu_rate_limiter.clone(),
+            trusted_proxies.clone(),
+        )));
     }
 
-    app = app.layer({
+    // Default CORS to restrictive/same-origin (no Access-Control-Allow-Origin) unless
+    // CORS_ORIGINS is explicitly configured by the operator.
+    {
         let cors_origins = std::env::var("CORS_ORIGINS").unwrap_or_default();
-        if cors_origins.is_empty() {
-            tower_http::cors::CorsLayer::permissive()
-        } else {
+        let origins: Vec<axum::http::HeaderValue> = cors_origins
+            .split(',')
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+            .filter_map(|o| o.parse().ok())
+            .collect();
+        if !origins.is_empty() {
             use tower_http::cors::{AllowOrigin, CorsLayer};
-            let origins: Vec<axum::http::HeaderValue> = cors_origins
-                .split(',')
-                .filter_map(|o| o.trim().parse().ok())
-                .collect();
-            CorsLayer::new()
-                .allow_origin(AllowOrigin::list(origins))
-                .allow_methods(tower_http::cors::Any)
-                .allow_headers(tower_http::cors::Any)
+            app = app.layer(
+                CorsLayer::new()
+                    .allow_origin(AllowOrigin::list(origins))
+                    .allow_methods(tower_http::cors::Any)
+                    .allow_headers(tower_http::cors::Any),
+            );
         }
-    });
+    }
 
     // Add /bridge-info endpoint when bridge mode is enabled
     if bridge_mode {
@@ -2316,7 +2590,7 @@ async fn main() {
     app = app.route("/", get(handle_cover_page));
 
     // Add /stats endpoint only when feature is enabled AND env var is set
-    // (relay profile only).
+    // (relay profile only). Protected with constant-time ADMIN_TOKEN verification.
     #[cfg(feature = "analytics")]
     {
         if analytics_enabled && let Some(ref pm) = peer_manager {
@@ -2326,12 +2600,22 @@ async fn main() {
             let pm_clone = pm.clone();
             app = app.route(
                 "/stats",
-                get(move || {
+                get(move |headers: axum::http::HeaderMap| {
                     let s = stats_clone.clone();
                     let p = peers_clone.clone();
                     let cs = client_stats_clone.clone();
                     let pm = pm_clone.clone();
                     async move {
+                        if std::env::var("ADMIN_TOKEN")
+                            .ok()
+                            .filter(|t| !t.is_empty())
+                            .is_none()
+                        {
+                            return StatusCode::NOT_FOUND.into_response();
+                        }
+                        if !check_admin_token(&headers) {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
                         let online = p.lock().await.len();
                         let server_json = s.to_json(online);
                         let client_json = cs.to_json();
@@ -2344,6 +2628,7 @@ async fn main() {
                             [(axum::http::header::CONTENT_TYPE, "application/json")],
                             combined,
                         )
+                            .into_response()
                     }
                 }),
             );
@@ -2827,8 +3112,29 @@ fn mls_ds_error_response(err: MlsDsError) -> axum::response::Response {
 
 async fn handle_mls_upload_key_packages(
     ds: Arc<Mutex<MlsDeliveryService>>,
+    access: PeersAccess,
+    rl: MlsRateLimiter,
+    client_ip: IpAddr,
+    headers: axum::http::HeaderMap,
     Json(req): Json<UploadKeyPackagesRequest>,
 ) -> axum::response::Response {
+    if rl.is_limited(&client_ip) {
+        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    }
+    let Some(target_peer) = parse_peer_id(&req.peer_id) else {
+        return mls_ds_error_response(MlsDsError::BadRequest("invalid peer_id"));
+    };
+    let key = match access.authenticate(&headers, PeersRequest::MlsKeyPackagesUpload(target_peer)) {
+        Ok(k) => k,
+        Err(e) => return peers_auth_refusal(e),
+    };
+    if PeerId::from_public_key(&key) != target_peer {
+        return (
+            StatusCode::FORBIDDEN,
+            "authenticated peer does not own peer_id",
+        )
+            .into_response();
+    }
     let mut decoded = Vec::with_capacity(req.key_packages.len());
     for kp_b64 in &req.key_packages {
         match decode_opaque_mls_b64(kp_b64) {
@@ -2848,10 +3154,24 @@ async fn handle_mls_upload_key_packages(
 
 async fn handle_mls_fetch_key_packages(
     ds: Arc<Mutex<MlsDeliveryService>>,
+    access: PeersAccess,
+    rl: MlsRateLimiter,
+    client_ip: IpAddr,
+    headers: axum::http::HeaderMap,
     peer_id: String,
 ) -> axum::response::Response {
-    if parse_hex32(&peer_id).is_none() {
+    if rl.is_limited(&client_ip) {
+        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    }
+    let Some(target_peer) = parse_peer_id(&peer_id) else {
         return mls_ds_error_response(MlsDsError::BadRequest("invalid peer_id"));
+    };
+    let key = match access.authenticate(&headers, PeersRequest::MlsKeyPackagesFetch(target_peer)) {
+        Ok(k) => k,
+        Err(e) => return peers_auth_refusal(e),
+    };
+    if !access.is_registered_peer_or_device(&key).await {
+        return (StatusCode::FORBIDDEN, "not registered on this relay").into_response();
     }
     let popped = ds.lock().await.pop_key_packages_for_peer(&peer_id);
     let key_packages = popped
@@ -2964,15 +3284,30 @@ async fn fanout_mls_commit_and_welcome(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_mls_submit_commit(
     ds: Arc<Mutex<MlsDeliveryService>>,
     peers: PeerMap,
+    access: PeersAccess,
+    rl: MlsRateLimiter,
+    client_ip: IpAddr,
+    headers: axum::http::HeaderMap,
     group_id_hex: String,
     Json(req): Json<SubmitCommitRequest>,
 ) -> axum::response::Response {
+    if rl.is_limited(&client_ip) {
+        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    }
     let Some(group_id) = parse_hex32(&group_id_hex) else {
         return mls_ds_error_response(MlsDsError::BadRequest("invalid group_id"));
     };
+    let key = match access.authenticate(&headers, PeersRequest::MlsCommit(group_id)) {
+        Ok(k) => k,
+        Err(e) => return peers_auth_refusal(e),
+    };
+    if !access.is_registered_peer_or_device(&key).await {
+        return (StatusCode::FORBIDDEN, "not registered on this relay").into_response();
+    }
     let commit_bytes = match decode_opaque_mls_b64(&req.commit) {
         Ok(b) => b,
         Err(e) => return mls_ds_error_response(e),
@@ -3022,12 +3357,26 @@ async fn handle_mls_submit_commit(
 
 async fn handle_mls_fetch_commits(
     ds: Arc<Mutex<MlsDeliveryService>>,
+    access: PeersAccess,
+    rl: MlsRateLimiter,
+    client_ip: IpAddr,
+    headers: axum::http::HeaderMap,
     group_id_hex: String,
     Query(params): Query<HashMap<String, String>>,
 ) -> axum::response::Response {
+    if rl.is_limited(&client_ip) {
+        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    }
     let Some(group_id) = parse_hex32(&group_id_hex) else {
         return mls_ds_error_response(MlsDsError::BadRequest("invalid group_id"));
     };
+    let key = match access.authenticate(&headers, PeersRequest::MlsCommitsFetch(group_id)) {
+        Ok(k) => k,
+        Err(e) => return peers_auth_refusal(e),
+    };
+    if !access.is_registered_peer_or_device(&key).await {
+        return (StatusCode::FORBIDDEN, "not registered on this relay").into_response();
+    }
     let since_epoch = match params.get("since_epoch") {
         None => 0,
         Some(v) => match v.parse::<u64>() {
@@ -3338,16 +3687,21 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
                     continue;
                 };
+                if my_peer_id.is_none() {
+                    send_error(&tx, "not_registered", "register first");
+                    continue;
+                }
                 match decode_binary_sfu_rtp(bin) {
                     Ok(frame) => {
-                        sfu.mark_conn_binary_rtp(frame.room_id, me.conn);
                         let room_id_hex = hex::encode(frame.room_id);
-                        match sfu.ingest_rtp_bytes(
+                        match sfu.ingest_rtp_bytes_from_ws(
                             frame.room_id,
+                            me.conn,
                             frame.track_id,
                             frame.rid,
                             frame.keyframe_start,
                             frame.rtp_bytes,
+                            true,
                         ) {
                             Ok(fwd) => {
                                 deliver_sfu_forward(
@@ -4127,7 +4481,10 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 let Some(ref ds) = mls_ds else {
                     continue;
                 };
-                let me_pid = my_peer_id.clone().unwrap_or_default();
+                let Some(ref me_pid) = my_peer_id else {
+                    send_error(&tx, "not_registered", "register first");
+                    continue;
+                };
                 let my_dev = my_slot.and_then(|s| s.id().map(hex::encode));
                 let mut gids = Vec::new();
                 if let Some(ref g) = incoming.group_id
@@ -4141,8 +4498,15 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     }
                 }
                 let mut guard = ds.lock().await;
+                let mut capped = false;
                 for gid in gids {
-                    guard.subscribe(gid, me_pid.clone(), my_dev.clone(), me.conn);
+                    if !guard.subscribe(gid, me_pid.clone(), my_dev.clone(), me.conn) {
+                        capped = true;
+                        break;
+                    }
+                }
+                if capped {
+                    send_error(&tx, "rate_limited", "MLS subscription limit reached");
                 }
             }
 
@@ -4150,6 +4514,10 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 let Some(ref ds) = mls_ds else {
                     continue;
                 };
+                if my_peer_id.is_none() {
+                    send_error(&tx, "not_registered", "register first");
+                    continue;
+                }
                 let (Some(group_id_hex), Some(epoch), Some(commit_b64)) =
                     (incoming.group_id, incoming.epoch, incoming.payload)
                 else {
@@ -4239,6 +4607,10 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 let Some(ref ds) = mls_ds else {
                     continue;
                 };
+                if my_peer_id.is_none() {
+                    send_error(&tx, "not_registered", "register first");
+                    continue;
+                }
                 let (Some(group_id_hex), Some(epoch), Some(payload_b64)) =
                     (incoming.group_id, incoming.epoch, incoming.payload)
                 else {
@@ -4289,6 +4661,10 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 let Some(ref mbx) = sealed_mailbox else {
                     continue;
                 };
+                let Some(caller_peer_id) = my_peer_id.as_deref().and_then(parse_hex32) else {
+                    send_error(&tx, "not_registered", "register first");
+                    continue;
+                };
                 let Some(mailbox_id_hex) = incoming.mailbox_id else {
                     send_error(
                         &tx,
@@ -4301,6 +4677,15 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     send_error(&tx, "invalid_mailbox_frame", "invalid mailbox_id");
                     continue;
                 };
+                if !verify_mailbox_owner(&caller_peer_id, &target, incoming.mailbox_key.as_deref())
+                {
+                    send_error(
+                        &tx,
+                        "mailbox_unauthorized",
+                        "mailbox ownership proof failed",
+                    );
+                    continue;
+                }
                 let drain = incoming.drain.unwrap_or(false);
                 let now_ms = unix_now_ms();
                 let mut guard = mbx.lock().await;
@@ -4354,6 +4739,10 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 let Some(ref mbx) = sealed_mailbox else {
                     continue;
                 };
+                let Some(caller_peer_id) = my_peer_id.as_deref().and_then(parse_hex32) else {
+                    send_error(&tx, "not_registered", "register first");
+                    continue;
+                };
                 let Some(mailbox_id_hex) = incoming.mailbox_id else {
                     send_error(
                         &tx,
@@ -4366,6 +4755,15 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     send_error(&tx, "invalid_mailbox_frame", "invalid mailbox_id");
                     continue;
                 };
+                if !verify_mailbox_owner(&caller_peer_id, &target, incoming.mailbox_key.as_deref())
+                {
+                    send_error(
+                        &tx,
+                        "mailbox_unauthorized",
+                        "mailbox ownership proof failed",
+                    );
+                    continue;
+                }
                 match mbx.lock().await.ack(&target, &incoming.receipt_ids) {
                     Ok(acked) => {
                         send_json(
@@ -4386,6 +4784,10 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 let Some(ref mbx) = sealed_mailbox else {
                     continue;
                 };
+                let Some(caller_peer_id) = my_peer_id.as_deref().and_then(parse_hex32) else {
+                    send_error(&tx, "not_registered", "register first");
+                    continue;
+                };
                 let Some(mailbox_id_hex) = incoming.mailbox_id else {
                     send_error(
                         &tx,
@@ -4398,6 +4800,15 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     send_error(&tx, "invalid_mailbox_frame", "invalid mailbox_id");
                     continue;
                 };
+                if !verify_mailbox_owner(&caller_peer_id, &target, incoming.mailbox_key.as_deref())
+                {
+                    send_error(
+                        &tx,
+                        "mailbox_unauthorized",
+                        "mailbox ownership proof failed",
+                    );
+                    continue;
+                }
                 let Some(verifiers) = parse_verifiers(&incoming.verifiers) else {
                     send_error(&tx, "invalid_mailbox_frame", "invalid verifiers");
                     continue;
@@ -4424,6 +4835,10 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
                     continue;
                 };
+                let Some(caller_peer_id) = my_peer_id.as_deref().and_then(parse_hex32) else {
+                    send_error(&tx, "not_registered", "register first");
+                    continue;
+                };
                 let (Some(room_id_hex), Some(group_id_hex), Some(epoch)) =
                     (incoming.room_id, incoming.group_id, incoming.epoch)
                 else {
@@ -4443,7 +4858,12 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     epoch,
                     members: incoming.members,
                 };
-                let res = sfu.upsert_roster(room_id, req);
+                let caller = SfuCaller::Ws {
+                    conn_id: me.conn,
+                    peer_id: caller_peer_id,
+                    device_id: my_slot.and_then(|s| s.id().copied()),
+                };
+                let res = sfu.upsert_roster(room_id, req, caller);
                 match res {
                     Ok((resp, evicted_conns)) => {
                         send_json(
@@ -4482,6 +4902,10 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
                     continue;
                 };
+                let Some(caller_peer_id) = my_peer_id.as_deref().and_then(parse_hex32) else {
+                    send_error(&tx, "not_registered", "register first");
+                    continue;
+                };
                 let (Some(room_id_hex), Some(token_b64)) = (incoming.room_id, incoming.token)
                 else {
                     send_error(
@@ -4501,7 +4925,12 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     role: incoming.role.unwrap_or(ParticipantRole::Presenter),
                     binary_rtp: incoming.binary_rtp.unwrap_or(false),
                 };
-                match sfu.join(room_id, req, unix_now(), Some(me.conn)) {
+                let caller = SfuCaller::Ws {
+                    conn_id: me.conn,
+                    peer_id: caller_peer_id,
+                    device_id: my_slot.and_then(|s| s.id().copied()),
+                };
+                match sfu.join(room_id, req, unix_now(), caller) {
                     Ok(resp) => {
                         send_json(
                             &tx,
@@ -4524,29 +4953,35 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
                     continue;
                 };
-                let (Some(room_id_hex), Some(pid)) = (incoming.room_id, incoming.participant_id)
-                else {
-                    send_error(
-                        &tx,
-                        "invalid_sfu_frame",
-                        "sfu_leave requires room_id and participant_id",
-                    );
+                let Some(caller_peer_id) = my_peer_id.as_deref().and_then(parse_hex32) else {
+                    send_error(&tx, "not_registered", "register first");
+                    continue;
+                };
+                let Some(room_id_hex) = incoming.room_id else {
+                    send_error(&tx, "invalid_sfu_frame", "sfu_leave requires room_id");
                     continue;
                 };
                 let Some(room_id) = parse_hex32(&room_id_hex) else {
                     send_error(&tx, "invalid_sfu_frame", "invalid room_id");
                     continue;
                 };
-                sfu.leave(room_id, &pid);
-                send_json(
-                    &tx,
-                    &OutgoingMessage {
-                        msg_type: "sfu_left".into(),
-                        room_id: Some(room_id_hex),
-                        participant_id: Some(pid),
-                        ..Default::default()
-                    },
-                );
+                let caller = SfuCaller::Ws {
+                    conn_id: me.conn,
+                    peer_id: caller_peer_id,
+                    device_id: my_slot.and_then(|s| s.id().copied()),
+                };
+                match sfu.leave(room_id, incoming.participant_id.as_deref(), caller) {
+                    Ok((pid, _)) => send_json(
+                        &tx,
+                        &OutgoingMessage {
+                            msg_type: "sfu_left".into(),
+                            room_id: Some(room_id_hex),
+                            participant_id: Some(pid),
+                            ..Default::default()
+                        },
+                    ),
+                    Err(_) => send_error(&tx, "sfu_forbidden", "SFU leave rejected"),
+                }
             }
 
             "sfu_pause" | "sfu_resume" => {
@@ -4554,13 +4989,16 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
                     continue;
                 };
-                let (Some(room_id_hex), Some(pid), Some(track_id)) =
-                    (incoming.room_id, incoming.participant_id, incoming.track_id)
+                let Some(caller_peer_id) = my_peer_id.as_deref().and_then(parse_hex32) else {
+                    send_error(&tx, "not_registered", "register first");
+                    continue;
+                };
+                let (Some(room_id_hex), Some(track_id)) = (incoming.room_id, incoming.track_id)
                 else {
                     send_error(
                         &tx,
                         "invalid_sfu_frame",
-                        "sfu_pause/sfu_resume requires room_id, participant_id, and track_id",
+                        "sfu_pause/sfu_resume requires room_id and track_id",
                     );
                     continue;
                 };
@@ -4568,14 +5006,29 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     send_error(&tx, "invalid_sfu_frame", "invalid room_id");
                     continue;
                 };
+                let caller = SfuCaller::Ws {
+                    conn_id: me.conn,
+                    peer_id: caller_peer_id,
+                    device_id: my_slot.and_then(|s| s.id().copied()),
+                };
                 let paused = incoming.msg_type == "sfu_pause";
                 let res = if paused {
-                    sfu.pause_subscription(room_id, &pid, &track_id)
+                    sfu.pause_subscription(
+                        room_id,
+                        incoming.participant_id.as_deref(),
+                        &track_id,
+                        caller,
+                    )
                 } else {
-                    sfu.resume_subscription(room_id, &pid, &track_id)
+                    sfu.resume_subscription(
+                        room_id,
+                        incoming.participant_id.as_deref(),
+                        &track_id,
+                        caller,
+                    )
                 };
                 match res {
-                    Ok(_) => send_json(
+                    Ok((pid, _)) => send_json(
                         &tx,
                         &OutgoingMessage {
                             msg_type: if paused {
@@ -4602,6 +5055,10 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
                     continue;
                 };
+                let Some(caller_peer_id) = my_peer_id.as_deref().and_then(parse_hex32) else {
+                    send_error(&tx, "not_registered", "register first");
+                    continue;
+                };
                 let (Some(room_id_hex), Some(track_id)) = (incoming.room_id, incoming.track_id)
                 else {
                     send_error(
@@ -4615,33 +5072,46 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     send_error(&tx, "invalid_sfu_frame", "invalid room_id");
                     continue;
                 };
+                let caller = SfuCaller::Ws {
+                    conn_id: me.conn,
+                    peer_id: caller_peer_id,
+                    device_id: my_slot.and_then(|s| s.id().copied()),
+                };
                 let rid = incoming.rid.unwrap_or_default();
-                if let Ok(Some(pli)) = sfu.request_keyframe(room_id, &track_id, &rid)
-                    && let Some(conn_id) = pli.conn_id
-                {
-                    let map = conn_map.read().unwrap_or_else(|e| e.into_inner());
-                    if let Some(sock) = map.get(&conn_id) {
-                        let pli_msg = OutgoingMessage {
-                            msg_type: "sfu_pli".into(),
-                            room_id: Some(room_id_hex),
-                            track_id: Some(pli.track_id),
-                            rid: if pli.rid.is_empty() {
-                                None
-                            } else {
-                                Some(pli.rid)
-                            },
-                            participant_id: Some(pli.publisher_id),
-                            ..Default::default()
+                match sfu.request_keyframe(room_id, &track_id, &rid, caller) {
+                    Ok(Some(pli)) => {
+                        if let Some(conn_id) = pli.conn_id {
+                            let map = conn_map.read().unwrap_or_else(|e| e.into_inner());
+                            if let Some(sock) = map.get(&conn_id) {
+                                let pli_msg = OutgoingMessage {
+                                    msg_type: "sfu_pli".into(),
+                                    room_id: Some(room_id_hex),
+                                    track_id: Some(pli.track_id),
+                                    rid: if pli.rid.is_empty() {
+                                        None
+                                    } else {
+                                        Some(pli.rid)
+                                    },
+                                    participant_id: Some(pli.publisher_id),
+                                    ..Default::default()
+                                }
+                                .to_json();
+                                sock.send_text(&pli_msg);
+                            }
                         }
-                        .to_json();
-                        sock.send_text(&pli_msg);
                     }
+                    Ok(None) => {}
+                    Err(_) => send_error(&tx, "sfu_forbidden", "SFU PLI rejected"),
                 }
             }
 
             "sfu_layers" => {
                 let Some(ref sfu) = sfu_service else {
                     send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
+                    continue;
+                };
+                let Some(caller_peer_id) = my_peer_id.as_deref().and_then(parse_hex32) else {
+                    send_error(&tx, "not_registered", "register first");
                     continue;
                 };
                 let Some(room_id_hex) = incoming.room_id else {
@@ -4658,7 +5128,12 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     subscriber_id: incoming.participant_id,
                     bwe_bps: incoming.bwe_bps,
                 };
-                match sfu.update_layers(room_id, req) {
+                let caller = SfuCaller::Ws {
+                    conn_id: me.conn,
+                    peer_id: caller_peer_id,
+                    device_id: my_slot.and_then(|s| s.id().copied()),
+                };
+                match sfu.update_layers(room_id, req, caller) {
                     Ok(_) => {
                         send_json(
                             &tx,
@@ -4678,6 +5153,10 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                     send_error(&tx, "sfu_disabled", "SFU is disabled on this relay");
                     continue;
                 };
+                if my_peer_id.is_none() {
+                    send_error(&tx, "not_registered", "register first");
+                    continue;
+                }
                 let (Some(room_id_hex), Some(track_id), Some(payload_b64)) =
                     (incoming.room_id, incoming.track_id, incoming.payload)
                 else {
@@ -4701,7 +5180,9 @@ async fn handle_socket(socket: WebSocket, ctx: WsCtx, client_ip: IpAddr, _conn_s
                 };
                 let rid = incoming.rid.unwrap_or_default();
                 let kf = incoming.keyframe_start.unwrap_or(false);
-                match sfu.ingest_rtp_bytes(room_id, &track_id, &rid, kf, &raw_rtp) {
+                match sfu.ingest_rtp_bytes_from_ws(
+                    room_id, me.conn, &track_id, &rid, kf, &raw_rtp, false,
+                ) {
                     Ok(fwd) => {
                         deliver_sfu_forward(
                             sfu,
@@ -4834,5 +5315,140 @@ mod tests {
             provider.kx_groups[0].name(),
             rustls::NamedGroup::X25519MLKEM768
         );
+    }
+
+    #[test]
+    fn relay_discovery_rejects_ssrf_targets_and_prefers_https() {
+        use std::net::{IpAddr, SocketAddr};
+
+        // Loopback, RFC1918, link-local/metadata, unspecified, ULA, IPv6 link-local,
+        // and IPv4-mapped IPv6 private/metadata addresses MUST all be rejected.
+        for bad in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "0.1.2.3",
+            "100.64.0.1",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.5",
+        ] {
+            let ip: IpAddr = bad.parse().unwrap();
+            assert!(!super::is_globally_routable_ip(ip), "must reject {bad}");
+            assert!(
+                super::discovered_peer_url_for_addr(SocketAddr::new(ip, 443)).is_none(),
+                "must not build URL for {bad}"
+            );
+        }
+
+        // Public global unicast addresses are accepted and formatted with https://.
+        let v4: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        assert_eq!(
+            super::discovered_peer_url_for_addr(v4).as_deref(),
+            Some("https://93.184.216.34:443")
+        );
+        let v6: SocketAddr = "[2606:2800:220:1:248:1893:25c8:1946]:8443".parse().unwrap();
+        assert_eq!(
+            super::discovered_peer_url_for_addr(v6).as_deref(),
+            Some("https://[2606:2800:220:1:248:1893:25c8:1946]:8443")
+        );
+        assert!(super::discovered_peer_url_for_addr("93.184.216.34:0".parse().unwrap()).is_none());
+
+        // URL validator rejects non-http(s) schemes and localhost/private hosts on discovery.
+        assert!(super::validate_peer_relay_url("file:///etc/passwd", true).is_none());
+        assert!(super::validate_peer_relay_url("ftp://93.184.216.34:21", true).is_none());
+        assert!(super::validate_peer_relay_url("http://localhost:9000", false).is_none());
+        assert!(super::validate_peer_relay_url("http://169.254.169.254:80", false).is_none());
+        assert!(super::validate_peer_relay_url("https://relay.example.org:443", false).is_some());
+    }
+
+    #[test]
+    fn relay_discovery_ignores_unverified_descriptors_and_upgrades_http_to_https() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use rtci_chat_protocol::address::PeerId;
+        use rtci_chat_relay::directory::{RelayDescriptor, RelayDirectory};
+
+        let our_pid = PeerId([0x01; 32]);
+        let now = 1_800_000_000u64;
+
+        // Forged (unsigned) descriptor pointing to a public IP:
+        // must NEVER enter known_urls because merge_descriptors rejects invalid signatures!
+        let forged_sk = SigningKey::from_bytes(&[0x22; 32]);
+        let forged_pk = forged_sk.verifying_key().to_bytes();
+        let forged = RelayDescriptor {
+            peer_id: PeerId::from_public_key(&forged_pk),
+            alg: rtci_chat_crypto::ED25519,
+            identity_key: forged_pk,
+            x25519_key: [0x22; 32],
+            addr: "93.184.216.34:9000".parse().unwrap(),
+            bandwidth_class: 1,
+            uptime_secs: 100,
+            timestamp: now,
+            signature: [0xFFu8; 64],
+            bandwidth_estimate: 10_000,
+            next_pubkey: None,
+        };
+
+        // Validly signed descriptor with a public IP:
+        let sk = SigningKey::from_bytes(&[0x44; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        let pid = PeerId::from_public_key(&pk);
+        let mut valid_public = RelayDescriptor {
+            peer_id: pid,
+            alg: rtci_chat_crypto::ED25519,
+            identity_key: pk,
+            x25519_key: [0x44; 32],
+            addr: "198.51.101.10:9000".parse().unwrap(),
+            bandwidth_class: 1,
+            uptime_secs: 100,
+            timestamp: now,
+            signature: [0u8; 64],
+            bandwidth_estimate: 10_000,
+            next_pubkey: None,
+        };
+        let sign_bytes = valid_public.signable_bytes();
+        valid_public.signature = sk.sign(&sign_bytes).to_bytes();
+
+        // Validly signed descriptor pointing to 169.254.169.254 (metadata SSRF attempt):
+        let sk2 = SigningKey::from_bytes(&[0x55; 32]);
+        let pk2 = sk2.verifying_key().to_bytes();
+        let pid2 = PeerId::from_public_key(&pk2);
+        let mut valid_metadata = RelayDescriptor {
+            peer_id: pid2,
+            alg: rtci_chat_crypto::ED25519,
+            identity_key: pk2,
+            x25519_key: [0x55; 32],
+            addr: "169.254.169.254:80".parse().unwrap(),
+            bandwidth_class: 1,
+            uptime_secs: 100,
+            timestamp: now,
+            signature: [0u8; 64],
+            bandwidth_estimate: 10_000,
+            next_pubkey: None,
+        };
+        let sign_bytes2 = valid_metadata.signable_bytes();
+        valid_metadata.signature = sk2.sign(&sign_bytes2).to_bytes();
+
+        let mut dir = RelayDirectory::new();
+        let merged =
+            dir.merge_descriptors(vec![forged, valid_public, valid_metadata], &our_pid, now);
+        assert_eq!(merged, 2);
+
+        // Pre-seed with http:// for the valid public peer to verify https:// preference upgrade.
+        let mut known = vec!["http://198.51.101.10:9000".to_owned()];
+        let added = super::merge_verified_discovered_peers(&dir, &our_pid, &mut known);
+        assert_eq!(added, vec!["https://198.51.101.10:9000".to_owned()]);
+        assert_eq!(known, vec!["https://198.51.101.10:9000".to_owned()]);
     }
 }

@@ -19,6 +19,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use rand::RngCore as _;
 use rtci_chat_core::device::OwnDevice;
 use rtci_chat_mls::MlsGroup;
+use rtci_chat_protocol::relay_auth::{PeersAuthorization, PeersRequest, RelayName};
 use rtci_chat_sframe::{AUDIO_CONTEXT_ID, GroupMediaCipher, SFrameSuite, VIDEO_CONTEXT_ID};
 use rtci_chat_sfu::{
     AuthorizedRoster, DEFAULT_ADMISSION_TOKEN_TTL_SECS, RoomAdmissionToken, derive_room_id,
@@ -405,6 +406,17 @@ impl GroupCallManager {
 
         let http = self.http_client();
         let url = format!("{base}/v1/sfu/rooms/{room_hex}/roster");
+        let auth_header = RelayName::from_url(&self.relay_url).ok().map(|relay| {
+            let dk = own_device.device_key();
+            PeersAuthorization::sign(
+                PeersRequest::SfuRoster(room_id),
+                dk.public_key_bytes(),
+                now_secs(),
+                relay,
+                |m| dk.sign(m),
+            )
+            .to_header()
+        });
         let body = HttpRosterBody {
             group_id: group_hex,
             epoch: roster.epoch,
@@ -412,13 +424,14 @@ impl GroupCallManager {
         };
         let tx = input.clone();
         tokio::spawn(async move {
-            let outcome = match http
+            let mut req = http
                 .post(&url)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(serde_json::to_string(&body).unwrap_or_default())
-                .send()
-                .await
-            {
+                .body(serde_json::to_string(&body).unwrap_or_default());
+            if let Some(auth) = auth_header {
+                req = req.header(reqwest::header::AUTHORIZATION, auth);
+            }
+            let outcome = match req.send().await {
                 Ok(resp) if resp.status().is_success() => Ok(()),
                 Ok(resp) if resp.status().as_u16() == 404 => {
                     Err("SFU is disabled on this relay (enable with --sfu / RELAY_SFU=1)".into())

@@ -31,6 +31,9 @@ pub const MAX_DEVICES_PER_ACCOUNT: usize = 32;
 /// Maximum offline opaque MLS frames buffered per `(peer_id, device_id)` target.
 pub const MAX_OFFLINE_FRAMES_PER_TARGET: usize = 256;
 
+/// Maximum distinct MLS groups one WebSocket connection may subscribe to.
+pub const MAX_SUBSCRIPTIONS_PER_CONN: usize = 256;
+
 /// A registered WebSocket subscriber listening for opaque MLS traffic on a group.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Subscriber {
@@ -363,13 +366,19 @@ impl MlsDeliveryService {
     }
 
     /// Subscribe a registered WebSocket connection to opaque traffic for `group_id`.
+    /// Returns `false` if this connection has reached [`MAX_SUBSCRIPTIONS_PER_CONN`].
     pub fn subscribe(
         &mut self,
         group_id: [u8; 32],
         peer_id: String,
         device_id: Option<String>,
         conn: u64,
-    ) {
+    ) -> bool {
+        let conn_set = self.conn_groups.entry(conn).or_default();
+        if !conn_set.contains(&group_id) && conn_set.len() >= MAX_SUBSCRIPTIONS_PER_CONN {
+            return false;
+        }
+        conn_set.insert(group_id);
         self.subscribers
             .entry(group_id)
             .or_default()
@@ -378,7 +387,7 @@ impl MlsDeliveryService {
                 device_id,
                 conn,
             });
-        self.conn_groups.entry(conn).or_default().insert(group_id);
+        true
     }
 
     /// Remove all group subscriptions belonging to a disconnected WebSocket connection.

@@ -53,7 +53,7 @@ shared, except as the law requires.
 rtci.chat has no account to look up, and the only record that can be tied to you is your IP
 address in the 14-day access log and in Cloudflare's systems. To ask about it, or to have it
 removed before the 14 days are up, open an issue at
-<https://github.com/Brainwires/rtci-chat/issues> without personal details, and the
+<https://github.com/rtci-dev/rtci-chat/issues> without personal details, and the
 operator will reply with a private way to continue.
 
 ## Where this comes from

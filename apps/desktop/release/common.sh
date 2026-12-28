@@ -9,7 +9,7 @@ REL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP_DIR="$(cd "$REL_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$DESKTOP_DIR/../.." && pwd)"
 DIST_DIR="${RTCI_CHAT_DIST_DIR:-$REPO_ROOT/dist/desktop}"
-GH_REPO="${RTCI_CHAT_GH_REPO:-Brainwires/rtci-chat}"
+GH_REPO="${RTCI_CHAT_GH_REPO:-rtci-dev/rtci-chat}"
 
 # The minisign (rsign2) secret key on a machine that signs (never in the repository), and the
 # public key committed next to this file once setup-keys.sh has made the pair.

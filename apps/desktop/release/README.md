@@ -35,7 +35,7 @@ per-release `SHA256SUMS`, macOS notarization from a Mac).
    ```sh
    cargo install --locked rsign2
    apps/desktop/release/setup-keys.sh          # secret key: ~/.rtci-chat/minisign.key (0600)
-   gh secret set MINISIGN_SECRET_KEY --repo Brainwires/rtci-chat < ~/.rtci-chat/minisign.key
+   gh secret set MINISIGN_SECRET_KEY --repo rtci-dev/rtci-chat < ~/.rtci-chat/minisign.key
    git add apps/desktop/release/rtci-chat-minisign.pub && git commit -m "desktop release: public key"
    ```
    Once `rtci-chat-minisign.pub` is committed, `sign.sh` refuses a key that does not match it.

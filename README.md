@@ -16,7 +16,7 @@ It stays strong where it counts: everything is end-to-end encrypted, there is no
 or username, keys live only on devices, relays and media servers are treated as untrusted, and one
 account spans several devices.
 
-> Built on the [`rtci`](https://github.com/Brainwires/rtci) sans-I/O WebRTC engine and pure-Rust post-quantum cryptography.
+> Built on the [`rtci`](https://github.com/rtci-dev/rtci) sans-I/O WebRTC engine and pure-Rust post-quantum cryptography.
 
 **Status: pre-release, milestone M2.** Desktop and web 1:1 (M1) works: pairing, chat, files and
 voice / video calls. Multi-device accounts (RCP-014) are implemented in the native client up to
@@ -92,7 +92,7 @@ apps/desktop (GPUI)      web/ (TS + wasm)        later: iOS / Android shells (Un
 | `rtci-chat-core` | Client library: bootstrap, sessions (PQXDH and the RCP-015 ratchet), groups, files, and the RCP-014 device layer (`device::`: per-device sessions, device lists, linking) | exists |
 | `rtci-chat-wasm` | Browser bindings for the PWA | exists |
 | `rtci-chat-relay-server` | Axum relay: signaling-only by default (register, SDP / ICE, presence, STUN URIs); opt-in relay profile with store-and-forward, federation, TURN credentials | exists |
-| `rtci-chat-rtc` | Async façade (`RtcHandle` / `RtcEvent`) over the sans-I/O [`rtci`](https://crates.io/crates/rtci) ([source](https://github.com/Brainwires/rtci)) engine (native), driven by [`rtci-stream-driver`](https://crates.io/crates/rtci-stream-driver)'s `PeerDriver`: sockets on every interface (IPv4 and IPv6), the engine's STUN and TURN gathering for the user's servers, data channels, RTP with RTX, ICE restart, track renegotiation, the congestion controller's estimate, a statistics digest; runs on tokio or, in virtual time, on `rtci-chat-simnet` | M1 |
+| `rtci-chat-rtc` | Async façade (`RtcHandle` / `RtcEvent`) over the sans-I/O [`rtci`](https://crates.io/crates/rtci) ([source](https://github.com/rtci-dev/rtci)) engine (native), driven by [`rtci-stream-driver`](https://crates.io/crates/rtci-stream-driver)'s `PeerDriver`: sockets on every interface (IPv4 and IPv6), the engine's STUN and TURN gathering for the user's servers, data channels, RTP with RTX, ICE restart, track renegotiation, the congestion controller's estimate, a statistics digest; runs on tokio or, in virtual time, on `rtci-chat-simnet` | M1 |
 | `rtci-chat-store` | Encrypted native persistence: SQLite with SQLCipher (bundled), database key in the OS keychain (`keyring`) or an owner-only key file on machines without one; identity, contacts, sessions, messages, sender queue, settings; schema migrations, incremental transactional writes, import of the earlier plaintext data directory, wipe | M1 |
 | `rtci-chat-app` | Headless client core: identity, RCP-003 pairing (code or QR, verification code, the same exchange as the web app), signaling-only relay client, a direct data channel per contact bound to the E2EE session (DTLS fingerprints, RCP-001 §10.5.1), 1:1 encrypted chat paced by the RCP-006 bandwidth mode, sender-side queue, 1:1 voice / video calls, file transfer that survives a lost connection and a restart (RCP-010); multi-device accounts (RCP-014: one device of its account, linking a device, calls ringing every device), `pq_policy` and signed pre-key rotation; the user's own TURN server ([TURN-SELF-HOST.md](TURN-SELF-HOST.md)) | M1 / M2 |
 | `apps/desktop` | GPUI desktop client: contacts, pairing, chat (UI v0), 1:1 calls with camera, echo cancellation and device menus; the M0 video spike behind `--spike` | M1 |

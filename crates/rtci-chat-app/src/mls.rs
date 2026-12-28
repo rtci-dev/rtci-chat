@@ -12,16 +12,20 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rand::RngCore as _;
 use rtci_chat_core::device::OwnDevice;
+use rtci_chat_crypto::device::DeviceKeyPair;
 use rtci_chat_mls::{
     DEFAULT_KEY_PACKAGE_POOL_SIZE, DeviceTrustStore, MAX_KEY_PACKAGE_LIFETIME_SECS, MlsDevice,
     MlsError, MlsGroup,
 };
+use rtci_chat_protocol::address::PeerId;
+use rtci_chat_protocol::relay_auth::{PeersAuthorization, PeersRequest, RelayName};
 use rtci_chat_store::{
     MlsGroupMemberRecord, MlsGroupRecord, MlsKeyPackageRecord, MlsMessageRecord, Op,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, oneshot};
+use zeroize::Zeroizing;
 
 use crate::engine::Input;
 use crate::ice::http_base;
@@ -226,6 +230,8 @@ pub(crate) struct MlsEngine {
     me_peer_id: String,
     me_device_id: String,
     relay_http_base: Option<String>,
+    relay_name: Option<RelayName>,
+    auth_signing_secret: Zeroizing<[u8; 32]>,
     relay_trust_anchors: Vec<Vec<u8>>,
     groups: BTreeMap<String, ActiveGroup>,
     stored_kps: BTreeMap<String, StoredKpMeta>,
@@ -314,11 +320,24 @@ impl MlsEngine {
             me_peer_id: hex::encode(own.peer_id().0),
             me_device_id: hex::encode(own.device_id()),
             relay_http_base: http_base(relay_ws_url),
+            relay_name: RelayName::from_url(relay_ws_url).ok(),
+            auth_signing_secret: own.device_key().secret_bytes(),
             relay_trust_anchors: relay_trust_anchors.to_vec(),
             groups,
             stored_kps,
             pending_kp_upload_ids: Vec::new(),
         })
+    }
+
+    fn sign_ds_auth(&self, request: PeersRequest) -> Option<String> {
+        let relay = self.relay_name.clone()?;
+        let dk = DeviceKeyPair::from_secret_bytes(&self.auth_signing_secret);
+        Some(
+            PeersAuthorization::sign(request, dk.public_key_bytes(), now_secs(), relay, |m| {
+                dk.sign(m)
+            })
+            .to_header(),
+        )
     }
 
     /// Update identity after account rotation or device link.
@@ -328,6 +347,7 @@ impl MlsEngine {
             self.device = new_dev;
             self.me_peer_id = hex::encode(own.peer_id().0);
             self.me_device_id = hex::encode(own.device_id());
+            self.auth_signing_secret = own.device_key().secret_bytes();
             self.stored_kps.clear();
         }
     }
@@ -1062,6 +1082,8 @@ impl MlsEngine {
         g.staged_commit_digest = Some(commit.commit_digest);
 
         let gid = group_id.to_owned();
+        let group_id_bytes = g.group.group_id();
+        let auth_header = self.sign_ds_auth(PeersRequest::MlsCommit(group_id_bytes));
         let anchors = self.relay_trust_anchors.clone();
         let input = input.clone();
         let commit_b64 = BASE64.encode(&commit.commit_bytes);
@@ -1079,13 +1101,14 @@ impl MlsEngine {
                         "welcome": welcome_b64,
                         "welcome_targets": welcome_targets,
                     });
-                    match client
+                    let mut req = client
                         .post(&url)
                         .header(reqwest::header::CONTENT_TYPE, "application/json")
-                        .body(body.to_string())
-                        .send()
-                        .await
-                    {
+                        .body(body.to_string());
+                    if let Some(auth) = auth_header {
+                        req = req.header(reqwest::header::AUTHORIZATION, auth);
+                    }
+                    match req.send().await {
                         Ok(resp) => {
                             let status = resp.status().as_u16();
                             if status == 200 {
@@ -1124,16 +1147,31 @@ impl MlsEngine {
             let _ = reply.send(Err(AppError::Group("invalid relay HTTP base URL".into())));
             return;
         };
+        let signed_peers: Vec<(String, Option<String>)> = peer_ids
+            .into_iter()
+            .map(|pid| {
+                let auth = hex::decode(&pid)
+                    .ok()
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .and_then(|arr| {
+                        self.sign_ds_auth(PeersRequest::MlsKeyPackagesFetch(PeerId(arr)))
+                    });
+                (pid, auth)
+            })
+            .collect();
         let anchors = self.relay_trust_anchors.clone();
         let input = input.clone();
         tokio::spawn(async move {
             let res = async {
                 let client = build_http_client(&anchors)?;
                 let mut out = Vec::new();
-                for pid in peer_ids {
+                for (pid, auth_header) in signed_peers {
                     let url = format!("{base}/v1/mls/key-packages/{pid}");
-                    let resp = client
-                        .get(&url)
+                    let mut req = client.get(&url);
+                    if let Some(auth) = auth_header {
+                        req = req.header(reqwest::header::AUTHORIZATION, auth);
+                    }
+                    let resp = req
                         .send()
                         .await
                         .map_err(|e| format!("fetch key packages: {e}"))?;
@@ -1191,14 +1229,21 @@ impl MlsEngine {
             return;
         };
         let gid = group_id.to_owned();
+        let auth_header = hex::decode(group_id)
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .and_then(|arr| self.sign_ds_auth(PeersRequest::MlsCommitsFetch(arr)));
         let anchors = self.relay_trust_anchors.clone();
         let input = input.clone();
         tokio::spawn(async move {
             let res = async {
                 let client = build_http_client(&anchors)?;
                 let url = format!("{base}/v1/mls/groups/{gid}/commits?since_epoch={since_epoch}");
-                let resp = client
-                    .get(&url)
+                let mut req = client.get(&url);
+                if let Some(auth) = auth_header {
+                    req = req.header(reqwest::header::AUTHORIZATION, auth);
+                }
+                let resp = req
                     .send()
                     .await
                     .map_err(|e| format!("fetch commits: {e}"))?;

@@ -70,6 +70,20 @@ pub fn may_ask(request: PeersRequest, is_federation_peer: bool, is_registered_pe
         // RCP-001-MUST-092: TURN credentials go to a peer registered here, nobody else (a
         // federation peer is a relay, not a caller).
         PeersRequest::TurnCredentials => is_registered_peer,
+        // MLS DS, SFU, and Mailbox owner endpoints require an authenticated peer (with
+        // route-specific ownership / membership checks enforced in their handlers).
+        PeersRequest::MlsKeyPackagesUpload(_)
+        | PeersRequest::MlsKeyPackagesFetch(_)
+        | PeersRequest::MlsCommit(_)
+        | PeersRequest::MlsCommitsFetch(_)
+        | PeersRequest::SfuRoster(_)
+        | PeersRequest::SfuJoin(_)
+        | PeersRequest::SfuLeave(_)
+        | PeersRequest::SfuLayers(_)
+        | PeersRequest::SfuSubscription(_)
+        | PeersRequest::MailboxFetch(_)
+        | PeersRequest::MailboxAck(_)
+        | PeersRequest::MailboxVerifiers(_) => is_registered_peer,
     }
 }
 

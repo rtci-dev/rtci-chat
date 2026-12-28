@@ -61,6 +61,8 @@ pub struct Registry<T> {
     accounts: HashMap<String, Vec<Entry<T>>>,
     /// Secondary O(1) index mapping socket connection ID -> owning PeerId.
     conn_index: HashMap<u64, String>,
+    /// Secondary O(1) index mapping named device_id -> socket connection ID.
+    device_index: HashMap<[u8; 32], u64>,
     max_devices: usize,
 }
 
@@ -81,6 +83,7 @@ impl<T> Registry<T> {
         Self {
             accounts: HashMap::new(),
             conn_index: HashMap::new(),
+            device_index: HashMap::new(),
             max_devices,
         }
     }
@@ -102,6 +105,9 @@ impl<T> Registry<T> {
             let old = std::mem::replace(&mut e.socket, socket);
             self.conn_index.remove(&old_conn);
             self.conn_index.insert(conn, peer.to_owned());
+            if let DeviceSlot::Named(id) = slot {
+                self.device_index.insert(id, conn);
+            }
             return Ok(Some((old_conn, old)));
         }
         if entries.len() >= max {
@@ -112,6 +118,9 @@ impl<T> Registry<T> {
         }
         entries.push(Entry { slot, conn, socket });
         self.conn_index.insert(conn, peer.to_owned());
+        if let DeviceSlot::Named(id) = slot {
+            self.device_index.insert(id, conn);
+        }
         Ok(None)
     }
 
@@ -122,10 +131,25 @@ impl<T> Registry<T> {
             return false;
         };
         let before = entries.len();
-        entries.retain(|e| e.conn != conn);
+        let mut removed_devices = Vec::new();
+        entries.retain(|e| {
+            if e.conn == conn {
+                if let DeviceSlot::Named(id) = e.slot {
+                    removed_devices.push(id);
+                }
+                false
+            } else {
+                true
+            }
+        });
         let removed = entries.len() != before;
         if removed {
             self.conn_index.remove(&conn);
+            for id in removed_devices {
+                if self.device_index.get(&id).copied() == Some(conn) {
+                    self.device_index.remove(&id);
+                }
+            }
         }
         if entries.is_empty() {
             self.accounts.remove(peer);
@@ -140,6 +164,11 @@ impl<T> Registry<T> {
         let i = entries.iter().position(|e| e.slot == slot)?;
         let e = entries.remove(i);
         self.conn_index.remove(&e.conn);
+        if let DeviceSlot::Named(id) = slot
+            && self.device_index.get(&id).copied() == Some(e.conn)
+        {
+            self.device_index.remove(&id);
+        }
         if entries.is_empty() {
             self.accounts.remove(peer);
         }
@@ -149,6 +178,11 @@ impl<T> Registry<T> {
     /// Whether any device of `peer` is registered.
     pub fn is_online(&self, peer: &str) -> bool {
         self.accounts.contains_key(peer)
+    }
+
+    /// Whether a certified named device with `device_id` is currently registered.
+    pub fn is_device_online(&self, device_id: &[u8; 32]) -> bool {
+        self.device_index.contains_key(device_id)
     }
 
     /// Every socket registered under `peer` (RCP-014-MUST-058).

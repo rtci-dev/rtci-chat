@@ -20,11 +20,12 @@
 //!   backwards-compatible JSON fallback for legacy clients.
 
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::Path;
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, Path};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -32,18 +33,34 @@ use base64::Engine as _;
 use bytes::Bytes;
 use rtci::rtp;
 use rtci::shared::marshal::{Marshal, Unmarshal};
+use rtci_chat_crypto::device::device_id as derive_device_id;
+use rtci_chat_protocol::address::PeerId;
+use rtci_chat_protocol::relay_auth::{PEERS_AUTH_SCHEME, PeersRequest};
 use rtci_chat_sfu::{
-    AuthorizedMember, AuthorizedRoster, Layer, ParticipantRole, RoomAdmissionToken, RoomConfig,
-    RoomEvent, RtciChatSfuManager, SfuError, TrackAllocation, TrackPriority, sframe_audio_track,
-    sframe_video_track,
+    AuthorizedMember, AuthorizedRoster, Layer, MAX_ROOM_PARTICIPANTS, ParticipantRole,
+    RoomAdmissionToken, RoomConfig, RoomEvent, RtciChatSfuManager, SfuError, TrackAllocation,
+    TrackPriority, VerifiedParticipant, sframe_audio_track, sframe_video_track,
 };
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq as _;
+
+use crate::challenge::RelayNames;
+use crate::client_ip::{client_ip, limiter_key};
+use crate::peers_auth::{PeersAuthError, authenticate};
+use crate::rate_limit::SfuRateLimiter;
 
 /// Maximum serialized `RoomAdmissionToken` CBOR bytes accepted by `/v1/sfu/rooms/{id}/join`.
 pub const MAX_ADMISSION_TOKEN_BYTES: usize = 4_096;
 
 /// Maximum RTP packet size accepted over SFU WS media forwarding.
 pub const MAX_SFU_RTP_PACKET_BYTES: usize = 65_535;
+
+/// Hard upper bound on concurrent SFU rooms to prevent memory exhaustion DoS.
+pub const MAX_SFU_ROOMS: usize = 1_024;
+
+/// Maximum forward MLS epoch jump accepted in a single SFU roster update (prevents
+/// `epoch = u64::MAX` DoS/hijack).
+pub const MAX_ROSTER_EPOCH_JUMP: u64 = 64;
 
 /// Binary WebSocket SFU RTP frame magic header (`"SFU\x01"`).
 ///
@@ -383,6 +400,94 @@ pub enum SfuServiceError {
     Conflict(String),
     PayloadTooLarge(&'static str),
     TooManyRequests(&'static str),
+    ServiceUnavailable(&'static str),
+}
+
+/// Authenticated caller identity for SFU HTTP and WebSocket mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SfuCaller {
+    /// Authenticated via HTTP `PeersAuthorization` (`auth_key` = Ed25519 pubkey, `peer_id` = SHA-256(auth_key)).
+    Http {
+        auth_key: [u8; 32],
+        peer_id: [u8; 32],
+    },
+    /// Authenticated via a registered WebSocket connection.
+    Ws {
+        conn_id: u64,
+        peer_id: [u8; 32],
+        device_id: Option<[u8; 32]>,
+    },
+}
+
+impl SfuCaller {
+    /// Construct an HTTP caller from a verified `PeersAuthorization` Ed25519 public key.
+    #[must_use]
+    pub fn from_http_key(auth_key: [u8; 32]) -> Self {
+        Self::Http {
+            auth_key,
+            peer_id: PeerId::from_public_key(&auth_key).0,
+        }
+    }
+
+    fn ws_conn_id(&self) -> Option<u64> {
+        match *self {
+            Self::Ws { conn_id, .. } => Some(conn_id),
+            Self::Http { .. } => None,
+        }
+    }
+
+    fn matches_member(&self, member: &AuthorizedMember) -> bool {
+        match *self {
+            Self::Http { auth_key, peer_id } => {
+                bool::from(member.peer_id.ct_eq(&peer_id))
+                    || bool::from(member.device_key.ct_eq(&auth_key))
+            }
+            Self::Ws {
+                peer_id, device_id, ..
+            } => {
+                bool::from(member.peer_id.ct_eq(&peer_id))
+                    && device_id.is_none_or(|d| bool::from(member.device_id.ct_eq(&d)))
+            }
+        }
+    }
+
+    fn matches_verified(&self, verified: &VerifiedParticipant) -> bool {
+        match *self {
+            Self::Http { auth_key, peer_id } => {
+                bool::from(verified.peer_id.ct_eq(&peer_id))
+                    || bool::from(verified.device_key.ct_eq(&auth_key))
+            }
+            Self::Ws {
+                peer_id, device_id, ..
+            } => {
+                bool::from(verified.peer_id.ct_eq(&peer_id))
+                    && device_id.is_none_or(|d| bool::from(verified.device_id.ct_eq(&d)))
+            }
+        }
+    }
+
+    fn matches_token(&self, token: &RoomAdmissionToken) -> bool {
+        match *self {
+            Self::Http { auth_key, peer_id } => {
+                let dev_id = derive_device_id(&auth_key);
+                bool::from(token.peer_id.ct_eq(&peer_id))
+                    || bool::from(token.device_id.ct_eq(&dev_id))
+            }
+            Self::Ws {
+                peer_id, device_id, ..
+            } => {
+                bool::from(token.peer_id.ct_eq(&peer_id))
+                    && device_id.is_none_or(|d| bool::from(token.device_id.ct_eq(&d)))
+            }
+        }
+    }
+}
+
+fn roster_members_equal(a: &[AuthorizedMember], b: &[AuthorizedMember]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().all(|m| b.contains(m))
 }
 
 impl From<SfuError> for SfuServiceError {
@@ -409,6 +514,8 @@ struct SfuRoomState {
     manager: RtciChatSfuManager,
     /// `participant_id -> ws_conn_id` for WS-connected participants in this room.
     ws_participants: HashMap<String, u64>,
+    /// Reverse index `ws_conn_id -> participant_id` for O(1) connection-to-participant binding.
+    ws_conn_to_participant: HashMap<u64, String>,
     /// Participants that prefer binary WS RTP framing (`SFU\x01`).
     binary_rtp_participants: HashSet<String>,
     /// `track_id -> publisher_participant_id` (presenters' published tracks only).
@@ -426,11 +533,40 @@ impl SfuRoomState {
         Self {
             manager,
             ws_participants: HashMap::new(),
+            ws_conn_to_participant: HashMap::new(),
             binary_rtp_participants: HashSet::new(),
             room_tracks: HashMap::new(),
             participant_tracks: HashMap::new(),
             subscriber_bwe: HashMap::new(),
         }
+    }
+
+    fn bind_ws_participant(&mut self, participant_id: String, conn_id: u64) -> Option<u64> {
+        // Clear any prior participant binding on this connection and any prior connection for
+        // this participant so the mapping stays 1:1.
+        if let Some(old_pid) = self
+            .ws_conn_to_participant
+            .insert(conn_id, participant_id.clone())
+            && old_pid != participant_id
+            && self.ws_participants.get(&old_pid).copied() == Some(conn_id)
+        {
+            self.ws_participants.remove(&old_pid);
+        }
+        let replaced = self.ws_participants.insert(participant_id, conn_id);
+        if let Some(old_cid) = replaced
+            && old_cid != conn_id
+        {
+            self.ws_conn_to_participant.remove(&old_cid);
+        }
+        replaced.filter(|&old_cid| old_cid != conn_id)
+    }
+
+    fn unbind_ws_participant(&mut self, participant_id: &str) -> Option<u64> {
+        let cid = self.ws_participants.remove(participant_id)?;
+        if self.ws_conn_to_participant.get(&cid).map(String::as_str) == Some(participant_id) {
+            self.ws_conn_to_participant.remove(&cid);
+        }
+        Some(cid)
     }
 
     fn cleanup_participant_tracks(&mut self, participant_id: &str) {
@@ -441,6 +577,60 @@ impl SfuRoomState {
         }
         self.binary_rtp_participants.remove(participant_id);
         self.subscriber_bwe.remove(participant_id);
+    }
+
+    /// Resolve the admitted `participant_id` that `caller` is authorized to act as in `room_id`.
+    fn resolve_admitted_caller(
+        &self,
+        room_id: &[u8; 32],
+        caller: SfuCaller,
+        requested_pid: Option<&str>,
+    ) -> Result<String, SfuServiceError> {
+        match caller {
+            SfuCaller::Ws { conn_id, .. } => {
+                let Some(admitted_pid) = self.ws_conn_to_participant.get(&conn_id) else {
+                    return Err(SfuServiceError::Forbidden(
+                        "connection is not admitted to this SFU room",
+                    ));
+                };
+                if let Some(req_pid) = requested_pid
+                    && req_pid != admitted_pid
+                {
+                    return Err(SfuServiceError::Forbidden(
+                        "participant_id does not match authenticated connection",
+                    ));
+                }
+                Ok(admitted_pid.clone())
+            }
+            SfuCaller::Http { .. } => {
+                let policy = self
+                    .manager
+                    .policy(room_id)
+                    .ok_or(SfuServiceError::NotFound("unknown SFU room"))?;
+                if let Some(req_pid) = requested_pid {
+                    let Some(verified) = policy.admitted_participants().get(req_pid) else {
+                        return Err(SfuServiceError::Forbidden(
+                            "participant is not admitted to this SFU room",
+                        ));
+                    };
+                    if !caller.matches_verified(verified) {
+                        return Err(SfuServiceError::Forbidden(
+                            "caller does not own requested participant_id",
+                        ));
+                    }
+                    Ok(req_pid.to_owned())
+                } else {
+                    policy
+                        .admitted_participants()
+                        .iter()
+                        .find(|(_, v)| caller.matches_verified(v))
+                        .map(|(pid, _)| pid.clone())
+                        .ok_or(SfuServiceError::Forbidden(
+                            "caller is not admitted to this SFU room",
+                        ))
+                }
+            }
+        }
     }
 }
 
@@ -454,6 +644,8 @@ pub struct SfuService {
     rooms: RwLock<HashMap<[u8; 32], Arc<StdMutex<SfuRoomState>>>>,
     /// Reverse index `ws_conn_id -> [(room_id, participant_id)]` for O(rooms_joined) disconnect cleanup.
     conn_rooms: ConnRoomsIndex,
+    /// Hard ceiling on concurrent rooms (`MAX_SFU_ROOMS` by default).
+    max_rooms: usize,
 }
 
 impl Default for SfuService {
@@ -463,13 +655,34 @@ impl Default for SfuService {
 }
 
 impl SfuService {
-    /// Create a new sharded SFU service.
+    /// Create a new sharded SFU service with the default [`MAX_SFU_ROOMS`] limit.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_max_rooms(MAX_SFU_ROOMS)
+    }
+
+    /// Create a new sharded SFU service with an explicit room cap.
+    #[must_use]
+    pub fn with_max_rooms(max_rooms: usize) -> Self {
         Self {
             rooms: RwLock::new(HashMap::new()),
             conn_rooms: RwLock::new(HashMap::new()),
+            max_rooms: max_rooms.max(1),
         }
+    }
+
+    /// Current number of active rooms.
+    #[must_use]
+    pub fn room_count(&self) -> usize {
+        self.rooms.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Look up the admitted `participant_id` bound to WebSocket `conn_id` in `room_id`.
+    #[must_use]
+    pub fn participant_for_conn(&self, room_id: &[u8; 32], conn_id: u64) -> Option<String> {
+        let room_lock = self.get_room(room_id)?;
+        let room = room_lock.lock().unwrap_or_else(|e| e.into_inner());
+        room.ws_conn_to_participant.get(&conn_id).cloned()
     }
 
     fn get_room(&self, room_id: &[u8; 32]) -> Option<Arc<StdMutex<SfuRoomState>>> {
@@ -504,32 +717,62 @@ impl SfuService {
     /// Create an SFU room or advance its authorized MLS roster to a newer epoch, immediately
     /// evicting any removed participants (`RCP-013-MUST-020`).
     ///
+    /// Security invariants:
+    /// - Enforces [`Self::max_rooms`] cap on room creation (returns `503 Service Unavailable`).
+    /// - Rejects `epoch == u64::MAX`, empty rosters, and forward epoch jumps exceeding
+    ///   [`MAX_ROSTER_EPOCH_JUMP`].
+    /// - Requires `caller` to be a member of the initial roster on room creation, and a member of
+    ///   the CURRENT authorized roster (and not a `Viewer`) on updates.
+    ///
     /// Returns `(response, evicted_ws_conn_ids)` so the caller can notify evicted WS sockets.
     pub fn upsert_roster(
         &self,
         room_id: [u8; 32],
         req: SfuRosterRequest,
+        caller: SfuCaller,
     ) -> Result<(SfuRosterResponse, Vec<(String, u64)>), SfuServiceError> {
         let roster = req.to_roster()?;
         let epoch = roster.epoch;
+        if epoch == u64::MAX {
+            return Err(SfuServiceError::BadRequest("invalid roster epoch"));
+        }
+        if roster.members.is_empty() || roster.members.len() > MAX_ROOM_PARTICIPANTS {
+            return Err(SfuServiceError::BadRequest("invalid roster member count"));
+        }
 
-        let existing = self.get_room(&room_id);
-        let Some(room_lock) = existing else {
-            let new_room = Arc::new(StdMutex::new(SfuRoomState::new(room_id, roster)));
-            self.rooms
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(room_id, new_room);
-            return Ok((
-                SfuRosterResponse {
-                    room_id: hex::encode(room_id),
-                    epoch,
-                    evicted: Vec::new(),
-                },
-                Vec::new(),
-            ));
+        let existing = match self.get_room(&room_id) {
+            Some(lock) => Some(lock),
+            None => {
+                // Only a member listed in the initial roster may create the room.
+                if !roster.members.iter().any(|m| caller.matches_member(m)) {
+                    return Err(SfuServiceError::Forbidden(
+                        "caller is not a member of the room roster",
+                    ));
+                }
+                let mut rooms = self.rooms.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(lock) = rooms.get(&room_id).cloned() {
+                    Some(lock)
+                } else {
+                    if rooms.len() >= self.max_rooms {
+                        return Err(SfuServiceError::ServiceUnavailable(
+                            "SFU room capacity reached",
+                        ));
+                    }
+                    let new_room = Arc::new(StdMutex::new(SfuRoomState::new(room_id, roster)));
+                    rooms.insert(room_id, new_room);
+                    return Ok((
+                        SfuRosterResponse {
+                            room_id: hex::encode(room_id),
+                            epoch,
+                            evicted: Vec::new(),
+                        },
+                        Vec::new(),
+                    ));
+                }
+            }
         };
 
+        let room_lock = existing.expect("room lock present");
         let (evicted, evicted_conns) = {
             let mut room = room_lock.lock().unwrap_or_else(|e| e.into_inner());
             let policy = room
@@ -539,7 +782,42 @@ impl SfuService {
             if policy.group_id() != roster.group_id {
                 return Err(SfuServiceError::Unauthorized("group_id mismatch".into()));
             }
-            let evicted = if roster.epoch == policy.epoch() {
+            if !policy
+                .roster()
+                .members
+                .iter()
+                .any(|m| caller.matches_member(m))
+            {
+                return Err(SfuServiceError::Forbidden(
+                    "caller is not an authorized member of this room",
+                ));
+            }
+            if let Some(cid) = caller.ws_conn_id()
+                && let Some(pid) = room.ws_conn_to_participant.get(&cid)
+                && policy.participant_role(pid) == Some(ParticipantRole::Viewer)
+            {
+                return Err(SfuServiceError::Forbidden(
+                    "viewer role cannot update room roster",
+                ));
+            }
+            let cur_epoch = policy.epoch();
+            if roster.epoch < cur_epoch {
+                return Err(SfuServiceError::Conflict(format!(
+                    "stale epoch {} < {cur_epoch}",
+                    roster.epoch
+                )));
+            }
+            if roster.epoch > cur_epoch.saturating_add(MAX_ROSTER_EPOCH_JUMP) {
+                return Err(SfuServiceError::BadRequest(
+                    "roster epoch jump exceeds allowed bound",
+                ));
+            }
+            let evicted = if roster.epoch == cur_epoch {
+                if !roster_members_equal(&roster.members, &policy.roster().members) {
+                    return Err(SfuServiceError::Conflict(
+                        "conflicting roster members for current epoch".into(),
+                    ));
+                }
                 Vec::new()
             } else {
                 room.manager
@@ -548,7 +826,7 @@ impl SfuService {
 
             let mut evicted_conns = Vec::new();
             for pid in &evicted {
-                if let Some(cid) = room.ws_participants.remove(pid) {
+                if let Some(cid) = room.unbind_ws_participant(pid) {
                     evicted_conns.push((pid.clone(), cid));
                 }
                 room.cleanup_participant_tracks(pid);
@@ -570,15 +848,16 @@ impl SfuService {
         ))
     }
 
-    /// Verify a CBOR-encoded [`RoomAdmissionToken`], admit the participant with their explicit
-    /// [`ParticipantRole`] (`Presenter` or receive-only `Viewer`), publish any presenter tracks,
-    /// and wire subscriptions without $O(N^2)$ viewer-to-viewer fanout.
+    /// Verify a CBOR-encoded [`RoomAdmissionToken`], confirm it matches `caller`, admit the
+    /// participant with their explicit [`ParticipantRole`] (`Presenter` or receive-only `Viewer`),
+    /// publish any presenter tracks, and wire subscriptions without $O(N^2)$ viewer-to-viewer
+    /// fanout.
     pub fn join(
         &self,
         room_id: [u8; 32],
         req: SfuJoinRequest,
         now_secs: u64,
-        conn_id: Option<u64>,
+        caller: SfuCaller,
     ) -> Result<SfuJoinResponse, SfuServiceError> {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(req.token_cbor_b64.as_bytes())
@@ -594,20 +873,27 @@ impl SfuService {
             ));
         }
         let token = RoomAdmissionToken::from_cbor(&raw)?;
+        if !caller.matches_token(&token) {
+            return Err(SfuServiceError::Forbidden(
+                "admission token does not match authenticated caller",
+            ));
+        }
+        let conn_id = caller.ws_conn_id();
         let room_lock = self
             .get_room(&room_id)
             .ok_or(SfuServiceError::NotFound("unknown SFU room"))?;
 
-        let resp = {
+        let (resp, replaced_conn) = {
             let mut room = room_lock.lock().unwrap_or_else(|e| e.into_inner());
             let verified = room
                 .manager
                 .admit_participant_with_role(&room_id, &token, now_secs, req.role)?;
 
-            if let Some(cid) = conn_id {
-                room.ws_participants
-                    .insert(verified.participant_id.clone(), cid);
-            }
+            let replaced_conn = if let Some(cid) = conn_id {
+                room.bind_ws_participant(verified.participant_id.clone(), cid)
+            } else {
+                None
+            };
             if req.binary_rtp {
                 room.binary_rtp_participants
                     .insert(verified.participant_id.clone());
@@ -618,6 +904,13 @@ impl SfuService {
             for spec in &req.tracks {
                 if spec.track_id.is_empty() || spec.track_id.len() > 128 {
                     return Err(SfuServiceError::BadRequest("invalid track_id"));
+                }
+                if let Some(existing_owner) = room.room_tracks.get(&spec.track_id)
+                    && existing_owner != &verified.participant_id
+                {
+                    return Err(SfuServiceError::Forbidden(
+                        "track_id already owned by another participant",
+                    ));
                 }
                 let published = match spec.kind.as_str() {
                     "audio" => sframe_audio_track(&spec.track_id, &verified.participant_id),
@@ -677,16 +970,22 @@ impl SfuService {
                 }
             }
 
-            SfuJoinResponse {
-                room_id: hex::encode(room_id),
-                participant_id: verified.participant_id,
-                leaf_index: verified.leaf_index,
-                epoch: verified.epoch,
-                role: req.role,
-                participants: all_participants,
-            }
+            (
+                SfuJoinResponse {
+                    room_id: hex::encode(room_id),
+                    participant_id: verified.participant_id,
+                    leaf_index: verified.leaf_index,
+                    epoch: verified.epoch,
+                    role: req.role,
+                    participants: all_participants,
+                },
+                replaced_conn,
+            )
         };
 
+        if let Some(old_cid) = replaced_conn {
+            self.unregister_conn_membership(old_cid, &room_id, &resp.participant_id);
+        }
         if let Some(cid) = conn_id {
             self.register_conn_membership(cid, room_id, resp.participant_id.clone());
         }
@@ -694,69 +993,86 @@ impl SfuService {
         Ok(resp)
     }
 
-    /// Gracefully remove a participant from an SFU room.
-    pub fn leave(&self, room_id: [u8; 32], participant_id: &str) -> bool {
-        let Some(room_lock) = self.get_room(&room_id) else {
-            return false;
-        };
-        let (left, removed_conn) = {
+    /// Gracefully remove a participant from an SFU room (strictly bound to `caller`).
+    pub fn leave(
+        &self,
+        room_id: [u8; 32],
+        requested_participant_id: Option<&str>,
+        caller: SfuCaller,
+    ) -> Result<(String, bool), SfuServiceError> {
+        let room_lock = self
+            .get_room(&room_id)
+            .ok_or(SfuServiceError::NotFound("unknown SFU room"))?;
+        let (participant_id, left, removed_conn) = {
             let mut room = room_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let removed_conn = room.ws_participants.remove(participant_id);
-            room.cleanup_participant_tracks(participant_id);
+            let participant_id =
+                room.resolve_admitted_caller(&room_id, caller, requested_participant_id)?;
+            let removed_conn = room.unbind_ws_participant(&participant_id);
+            room.cleanup_participant_tracks(&participant_id);
             let left = room
                 .manager
-                .leave_participant(&room_id, participant_id, Instant::now());
-            (left, removed_conn)
+                .leave_participant(&room_id, &participant_id, Instant::now());
+            (participant_id, left, removed_conn)
         };
         if let Some(cid) = removed_conn {
-            self.unregister_conn_membership(cid, &room_id, participant_id);
+            self.unregister_conn_membership(cid, &room_id, &participant_id);
         }
-        left
+        Ok((participant_id, left))
     }
 
     /// Pause a subscriber's track subscription (e.g. offscreen or hidden video tile).
     pub fn pause_subscription(
         &self,
         room_id: [u8; 32],
-        subscriber_id: &str,
+        requested_subscriber_id: Option<&str>,
         track_id: &str,
-    ) -> Result<bool, SfuServiceError> {
+        caller: SfuCaller,
+    ) -> Result<(String, bool), SfuServiceError> {
         let room_lock = self
             .get_room(&room_id)
             .ok_or(SfuServiceError::NotFound("unknown SFU room"))?;
         let mut room = room_lock.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(room
+        let subscriber_id =
+            room.resolve_admitted_caller(&room_id, caller, requested_subscriber_id)?;
+        let updated = room
             .manager
-            .pause_subscription(&room_id, subscriber_id, track_id)?)
+            .pause_subscription(&room_id, &subscriber_id, track_id)?;
+        Ok((subscriber_id, updated))
     }
 
     /// Resume a previously paused track subscription.
     pub fn resume_subscription(
         &self,
         room_id: [u8; 32],
-        subscriber_id: &str,
+        requested_subscriber_id: Option<&str>,
         track_id: &str,
-    ) -> Result<bool, SfuServiceError> {
+        caller: SfuCaller,
+    ) -> Result<(String, bool), SfuServiceError> {
         let room_lock = self
             .get_room(&room_id)
             .ok_or(SfuServiceError::NotFound("unknown SFU room"))?;
         let mut room = room_lock.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(room
+        let subscriber_id =
+            room.resolve_admitted_caller(&room_id, caller, requested_subscriber_id)?;
+        let updated = room
             .manager
-            .resume_subscription(&room_id, subscriber_id, track_id)?)
+            .resume_subscription(&room_id, &subscriber_id, track_id)?;
+        Ok((subscriber_id, updated))
     }
 
-    /// Room-level coalesced PLI keyframe request for `(track_id, rid)`.
+    /// Room-level coalesced PLI keyframe request for `(track_id, rid)` from an admitted participant.
     pub fn request_keyframe(
         &self,
         room_id: [u8; 32],
         track_id: &str,
         rid: &str,
+        caller: SfuCaller,
     ) -> Result<Option<SfuPliTarget>, SfuServiceError> {
         let room_lock = self
             .get_room(&room_id)
             .ok_or(SfuServiceError::NotFound("unknown SFU room"))?;
         let mut room = room_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _admitted_pid = room.resolve_admitted_caller(&room_id, caller, None)?;
         let Some(req) = room
             .manager
             .request_keyframe(&room_id, track_id, rid, Instant::now())
@@ -772,16 +1088,31 @@ impl SfuService {
         }))
     }
 
-    /// Update published track simulcast/SVC layer rates or subscriber BWE allocations.
+    /// Update published track simulcast/SVC layer rates (track owner only) or subscriber BWE
+    /// allocations (subscriber self only).
     pub fn update_layers(
         &self,
         room_id: [u8; 32],
         req: SfuLayersRequest,
+        caller: SfuCaller,
     ) -> Result<SfuLayersResponse, SfuServiceError> {
         let room_lock = self
             .get_room(&room_id)
             .ok_or(SfuServiceError::NotFound("unknown SFU room"))?;
         let mut room = room_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let caller_pid =
+            room.resolve_admitted_caller(&room_id, caller, req.subscriber_id.as_deref())?;
+
+        if let Some(ref tid) = req.track_id {
+            match room.room_tracks.get(tid) {
+                Some(owner) if owner == &caller_pid => {}
+                Some(_) => {
+                    return Err(SfuServiceError::Forbidden("caller does not own track"));
+                }
+                None => return Err(SfuServiceError::NotFound("unknown track")),
+            }
+        }
+
         let mut updated = false;
         if let Some(ref tid) = req.track_id {
             let layers = req
@@ -795,7 +1126,8 @@ impl SfuService {
             updated = room.manager.set_track_layers(&room_id, tid, layers);
         }
         let mut allocations = Vec::new();
-        if let (Some(sub_id), Some(bwe_bps)) = (req.subscriber_id.as_deref(), req.bwe_bps) {
+        if let Some(bwe_bps) = req.bwe_bps {
+            let sub_id = req.subscriber_id.as_deref().unwrap_or(&caller_pid);
             room.subscriber_bwe.insert(sub_id.to_owned(), bwe_bps);
             let allocs =
                 room.manager
@@ -855,13 +1187,11 @@ impl SfuService {
     }
 
     /// Forward an inbound SFrame-encrypted RTP packet through the SFU room without touching
-    /// ciphertext bytes, returning:
-    /// - marshaled packets for each eligible subscriber (with binary/JSON preference),
-    /// - room-coalesced PLI keyframe requests to deliver to the track's publisher,
-    /// - any active-speaker change inferred from cleartext RFC 6464 `AudioLevelExtension`.
+    /// ciphertext bytes, strictly enforcing `room_tracks[track_id] == sender_participant_id`.
     pub fn ingest_rtp_bytes(
         &self,
         room_id: [u8; 32],
+        sender_participant_id: &str,
         track_id: &str,
         rid: &str,
         keyframe_start: bool,
@@ -876,13 +1206,98 @@ impl SfuService {
         let mut slice = raw_rtp;
         let pkt = rtp::Packet::unmarshal(&mut slice)
             .map_err(|_| SfuServiceError::BadRequest("malformed RTP packet"))?;
-        let orig_payload = pkt.payload.clone();
 
-        let now = Instant::now();
         let mut room = room_lock.lock().unwrap_or_else(|e| e.into_inner());
+        Self::ingest_rtp_locked(
+            &mut room,
+            room_id,
+            sender_participant_id,
+            track_id,
+            rid,
+            keyframe_start,
+            &pkt,
+        )
+    }
+
+    /// Forward an inbound SFrame-encrypted RTP packet originating from a registered WebSocket
+    /// `conn_id`, atomically verifying connection admission, track ownership, and (if
+    /// `mark_binary_rtp` is true) marking the sender as binary-RTP capable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_rtp_bytes_from_ws(
+        &self,
+        room_id: [u8; 32],
+        conn_id: u64,
+        track_id: &str,
+        rid: &str,
+        keyframe_start: bool,
+        raw_rtp: &[u8],
+        mark_binary_rtp: bool,
+    ) -> Result<SfuForwardResult, SfuServiceError> {
+        if raw_rtp.len() > MAX_SFU_RTP_PACKET_BYTES {
+            return Err(SfuServiceError::PayloadTooLarge("RTP packet too large"));
+        }
+        let room_lock = self
+            .get_room(&room_id)
+            .ok_or(SfuServiceError::NotFound("unknown SFU room"))?;
+        let mut slice = raw_rtp;
+        let pkt = rtp::Packet::unmarshal(&mut slice)
+            .map_err(|_| SfuServiceError::BadRequest("malformed RTP packet"))?;
+
+        let mut room = room_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sender_pid) = room.ws_conn_to_participant.get(&conn_id).cloned() else {
+            return Err(SfuServiceError::Forbidden(
+                "connection is not admitted to this SFU room",
+            ));
+        };
+        if mark_binary_rtp {
+            room.binary_rtp_participants.insert(sender_pid.clone());
+        }
+        Self::ingest_rtp_locked(
+            &mut room,
+            room_id,
+            &sender_pid,
+            track_id,
+            rid,
+            keyframe_start,
+            &pkt,
+        )
+    }
+
+    fn ingest_rtp_locked(
+        room: &mut SfuRoomState,
+        room_id: [u8; 32],
+        sender_participant_id: &str,
+        track_id: &str,
+        rid: &str,
+        keyframe_start: bool,
+        pkt: &rtp::Packet,
+    ) -> Result<SfuForwardResult, SfuServiceError> {
+        // Strict track ownership check: only the publisher of `track_id` may inject RTP on it.
+        match room.room_tracks.get(track_id) {
+            Some(owner) if owner == sender_participant_id => {}
+            Some(_) => {
+                return Err(SfuServiceError::Forbidden("sender does not own track"));
+            }
+            None => {
+                return Err(SfuServiceError::NotFound("unknown track"));
+            }
+        }
+        if room
+            .manager
+            .policy(&room_id)
+            .and_then(|p| p.participant_role(sender_participant_id))
+            != Some(ParticipantRole::Presenter)
+        {
+            return Err(SfuServiceError::Forbidden(
+                "only admitted presenters may send RTP",
+            ));
+        }
+
+        let orig_payload = pkt.payload.clone();
+        let now = Instant::now();
         let (fwd, plis) =
             room.manager
-                .ingest_rtp(&room_id, now, track_id, rid, keyframe_start, &pkt);
+                .ingest_rtp(&room_id, now, track_id, rid, keyframe_start, pkt);
         let events = room.manager.drain_events(&room_id);
         let dominant_speaker = events.into_iter().rev().find_map(|ev| match ev {
             RoomEvent::ActiveSpeakerChanged { change, .. } => change.dominant,
@@ -965,7 +1380,7 @@ impl SfuService {
             if let Some(room_lock) = self.get_room(&room_id) {
                 let mut room = room_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if room.ws_participants.get(&pid).copied() == Some(conn_id) {
-                    room.ws_participants.remove(&pid);
+                    room.unbind_ws_participant(&pid);
                     room.cleanup_participant_tracks(&pid);
                     room.manager.leave_participant(&room_id, &pid, now);
                 }
@@ -974,125 +1389,257 @@ impl SfuService {
     }
 }
 
+/// Shared state for authenticated SFU HTTP routes (`/v1/sfu/rooms/{room_id}/*`).
+#[derive(Clone)]
+pub struct SfuHttpState {
+    pub sfu: Arc<SfuService>,
+    pub relay_names: Arc<RelayNames>,
+    pub limiter: SfuRateLimiter,
+    pub trusted_proxies: Arc<HashSet<IpAddr>>,
+}
+
+impl SfuHttpState {
+    /// Construct SFU HTTP handler state.
+    pub fn new(
+        sfu: Arc<SfuService>,
+        relay_names: Arc<RelayNames>,
+        limiter: SfuRateLimiter,
+        trusted_proxies: Arc<HashSet<IpAddr>>,
+    ) -> Self {
+        Self {
+            sfu,
+            relay_names,
+            limiter,
+            trusted_proxies,
+        }
+    }
+}
+
 /// Build the opt-in SFU HTTP router (`/v1/sfu/rooms/{room_id}/*`).
 ///
-/// MUST only be merged when `RelayPolicy::sfu_enabled` is true.
-pub fn sfu_router(sfu: Arc<SfuService>) -> Router {
+/// MUST only be merged when `RelayPolicy::sfu_enabled` is true. Every route requires a valid
+/// `RCP-Ed25519` [`PeersAuthorization`](rtci_chat_protocol::relay_auth::PeersAuthorization)
+/// header bound to the room and operation, plus per-IP rate limiting.
+pub fn sfu_router(state: SfuHttpState) -> Router {
     Router::new()
         .route(
             "/v1/sfu/rooms/{room_id}/roster",
             post({
-                let sfu = sfu.clone();
-                move |Path(room_id): Path<String>, Json(body): Json<SfuRosterRequest>| {
-                    let sfu = sfu.clone();
-                    async move { handle_sfu_roster(sfu, room_id, body) }
+                let st = state.clone();
+                move |Path(room_id): Path<String>,
+                      headers: HeaderMap,
+                      ConnectInfo(addr): ConnectInfo<SocketAddr>,
+                      Json(body): Json<SfuRosterRequest>| {
+                    let st = st.clone();
+                    async move { handle_sfu_roster(st, room_id, headers, addr, body) }
                 }
             }),
         )
         .route(
             "/v1/sfu/rooms/{room_id}/join",
             post({
-                let sfu = sfu.clone();
-                move |Path(room_id): Path<String>, Json(body): Json<SfuJoinRequest>| {
-                    let sfu = sfu.clone();
-                    async move { handle_sfu_join(sfu, room_id, body) }
+                let st = state.clone();
+                move |Path(room_id): Path<String>,
+                      headers: HeaderMap,
+                      ConnectInfo(addr): ConnectInfo<SocketAddr>,
+                      Json(body): Json<SfuJoinRequest>| {
+                    let st = st.clone();
+                    async move { handle_sfu_join(st, room_id, headers, addr, body) }
                 }
             }),
         )
         .route(
             "/v1/sfu/rooms/{room_id}/leave",
             post({
-                let sfu = sfu.clone();
-                move |Path(room_id): Path<String>, Json(body): Json<SfuLeaveRequest>| {
-                    let sfu = sfu.clone();
-                    async move { handle_sfu_leave(sfu, room_id, body) }
+                let st = state.clone();
+                move |Path(room_id): Path<String>,
+                      headers: HeaderMap,
+                      ConnectInfo(addr): ConnectInfo<SocketAddr>,
+                      Json(body): Json<SfuLeaveRequest>| {
+                    let st = st.clone();
+                    async move { handle_sfu_leave(st, room_id, headers, addr, body) }
                 }
             }),
         )
         .route(
             "/v1/sfu/rooms/{room_id}/layers",
             post({
-                let sfu = sfu.clone();
-                move |Path(room_id): Path<String>, Json(body): Json<SfuLayersRequest>| {
-                    let sfu = sfu.clone();
-                    async move { handle_sfu_layers(sfu, room_id, body) }
+                let st = state.clone();
+                move |Path(room_id): Path<String>,
+                      headers: HeaderMap,
+                      ConnectInfo(addr): ConnectInfo<SocketAddr>,
+                      Json(body): Json<SfuLayersRequest>| {
+                    let st = st.clone();
+                    async move { handle_sfu_layers(st, room_id, headers, addr, body) }
                 }
             }),
         )
         .route(
             "/v1/sfu/rooms/{room_id}/subscriptions",
             post({
-                let sfu = sfu.clone();
-                move |Path(room_id): Path<String>, Json(body): Json<SfuSubscriptionRequest>| {
-                    let sfu = sfu.clone();
-                    async move { handle_sfu_subscription(sfu, room_id, body) }
+                let st = state.clone();
+                move |Path(room_id): Path<String>,
+                      headers: HeaderMap,
+                      ConnectInfo(addr): ConnectInfo<SocketAddr>,
+                      Json(body): Json<SfuSubscriptionRequest>| {
+                    let st = st.clone();
+                    async move { handle_sfu_subscription(st, room_id, headers, addr, body) }
                 }
             }),
         )
 }
 
+fn sfu_auth_refusal(e: PeersAuthError) -> Response {
+    let reason = match e {
+        PeersAuthError::Missing => "authentication required",
+        PeersAuthError::Malformed => "malformed authorization",
+        PeersAuthError::WrongRelay => "signed for another relay name",
+        PeersAuthError::Stale => "stale or future timestamp",
+        PeersAuthError::BadSignature => "signature verification failed",
+    };
+    (
+        StatusCode::UNAUTHORIZED,
+        [(axum::http::header::WWW_AUTHENTICATE, PEERS_AUTH_SCHEME)],
+        reason,
+    )
+        .into_response()
+}
+
+fn authenticate_sfu_http(
+    state: &SfuHttpState,
+    headers: &HeaderMap,
+    addr: SocketAddr,
+    request: PeersRequest,
+) -> Result<SfuCaller, Response> {
+    let ip = limiter_key(client_ip(addr.ip(), headers, &state.trusted_proxies));
+    if state.limiter.is_limited(&ip) {
+        return Err(sfu_error_response(SfuServiceError::TooManyRequests(
+            "rate limited",
+        )));
+    }
+    let auth_header = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let key = authenticate(auth_header, request, &state.relay_names, unix_now_secs())
+        .map_err(sfu_auth_refusal)?;
+    Ok(SfuCaller::from_http_key(key))
+}
+
 fn handle_sfu_roster(
-    sfu: Arc<SfuService>,
+    state: SfuHttpState,
     room_id_hex: String,
+    headers: HeaderMap,
+    addr: SocketAddr,
     body: SfuRosterRequest,
 ) -> Response {
     let Some(room_id) = parse_hex32(&room_id_hex) else {
         return sfu_error_response(SfuServiceError::BadRequest("invalid room_id"));
     };
-    match sfu.upsert_roster(room_id, body) {
+    let caller =
+        match authenticate_sfu_http(&state, &headers, addr, PeersRequest::SfuRoster(room_id)) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+    match state.sfu.upsert_roster(room_id, body, caller) {
         Ok((resp, _)) => (StatusCode::OK, Json(resp)).into_response(),
         Err(e) => sfu_error_response(e),
     }
 }
 
-fn handle_sfu_join(sfu: Arc<SfuService>, room_id_hex: String, body: SfuJoinRequest) -> Response {
+fn handle_sfu_join(
+    state: SfuHttpState,
+    room_id_hex: String,
+    headers: HeaderMap,
+    addr: SocketAddr,
+    body: SfuJoinRequest,
+) -> Response {
     let Some(room_id) = parse_hex32(&room_id_hex) else {
         return sfu_error_response(SfuServiceError::BadRequest("invalid room_id"));
     };
+    let caller = match authenticate_sfu_http(&state, &headers, addr, PeersRequest::SfuJoin(room_id))
+    {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let now_secs = unix_now_secs();
-    match sfu.join(room_id, body, now_secs, None) {
+    match state.sfu.join(room_id, body, now_secs, caller) {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(e) => sfu_error_response(e),
     }
 }
 
-fn handle_sfu_leave(sfu: Arc<SfuService>, room_id_hex: String, body: SfuLeaveRequest) -> Response {
+fn handle_sfu_leave(
+    state: SfuHttpState,
+    room_id_hex: String,
+    headers: HeaderMap,
+    addr: SocketAddr,
+    body: SfuLeaveRequest,
+) -> Response {
     let Some(room_id) = parse_hex32(&room_id_hex) else {
         return sfu_error_response(SfuServiceError::BadRequest("invalid room_id"));
     };
-    let left = sfu.leave(room_id, &body.participant_id);
-    (StatusCode::OK, Json(SfuLeaveResponse { left })).into_response()
+    let caller =
+        match authenticate_sfu_http(&state, &headers, addr, PeersRequest::SfuLeave(room_id)) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+    match state.sfu.leave(room_id, Some(&body.participant_id), caller) {
+        Ok((_, left)) => (StatusCode::OK, Json(SfuLeaveResponse { left })).into_response(),
+        Err(e) => sfu_error_response(e),
+    }
 }
 
 fn handle_sfu_layers(
-    sfu: Arc<SfuService>,
+    state: SfuHttpState,
     room_id_hex: String,
+    headers: HeaderMap,
+    addr: SocketAddr,
     body: SfuLayersRequest,
 ) -> Response {
     let Some(room_id) = parse_hex32(&room_id_hex) else {
         return sfu_error_response(SfuServiceError::BadRequest("invalid room_id"));
     };
-    match sfu.update_layers(room_id, body) {
+    let caller =
+        match authenticate_sfu_http(&state, &headers, addr, PeersRequest::SfuLayers(room_id)) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+    match state.sfu.update_layers(room_id, body, caller) {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(e) => sfu_error_response(e),
     }
 }
 
 fn handle_sfu_subscription(
-    sfu: Arc<SfuService>,
+    state: SfuHttpState,
     room_id_hex: String,
+    headers: HeaderMap,
+    addr: SocketAddr,
     body: SfuSubscriptionRequest,
 ) -> Response {
     let Some(room_id) = parse_hex32(&room_id_hex) else {
         return sfu_error_response(SfuServiceError::BadRequest("invalid room_id"));
     };
+    let caller = match authenticate_sfu_http(
+        &state,
+        &headers,
+        addr,
+        PeersRequest::SfuSubscription(room_id),
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let res = if body.paused {
-        sfu.pause_subscription(room_id, &body.participant_id, &body.track_id)
+        state
+            .sfu
+            .pause_subscription(room_id, Some(&body.participant_id), &body.track_id, caller)
     } else {
-        sfu.resume_subscription(room_id, &body.participant_id, &body.track_id)
+        state
+            .sfu
+            .resume_subscription(room_id, Some(&body.participant_id), &body.track_id, caller)
     };
     match res {
-        Ok(updated) => (
+        Ok((_, updated)) => (
             StatusCode::OK,
             Json(SfuSubscriptionResponse {
                 updated,
@@ -1121,6 +1668,11 @@ fn sfu_error_response(err: SfuServiceError) -> Response {
         SfuServiceError::TooManyRequests(msg) => (
             StatusCode::TOO_MANY_REQUESTS,
             "resource_limit",
+            msg.to_owned(),
+        ),
+        SfuServiceError::ServiceUnavailable(msg) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
             msg.to_owned(),
         ),
     };
@@ -1227,13 +1779,34 @@ mod tests {
         let (dk_v1, cert_v1, m_v1) = mk_member(2);
         let (dk_v2, cert_v2, m_v2) = mk_member(3);
 
+        let caller_p = SfuCaller::Ws {
+            conn_id: 100,
+            peer_id: m_p.peer_id,
+            device_id: Some(m_p.device_id),
+        };
+        let caller_v1_bad = SfuCaller::Ws {
+            conn_id: 200,
+            peer_id: m_v1.peer_id,
+            device_id: Some(m_v1.device_id),
+        };
+        let caller_v1 = SfuCaller::Ws {
+            conn_id: 201,
+            peer_id: m_v1.peer_id,
+            device_id: Some(m_v1.device_id),
+        };
+        let caller_v2 = SfuCaller::Ws {
+            conn_id: 202,
+            peer_id: m_v2.peer_id,
+            device_id: Some(m_v2.device_id),
+        };
+
         let sfu = SfuService::new();
         let roster = AuthorizedRoster {
             group_id,
             epoch: 1,
             members: vec![m_p, m_v1, m_v2],
         };
-        sfu.upsert_roster(room_id, SfuRosterRequest::from_roster(&roster))
+        sfu.upsert_roster(room_id, SfuRosterRequest::from_roster(&roster), caller_p)
             .unwrap();
 
         // Presenter joins with a video track.
@@ -1251,7 +1824,7 @@ mod tests {
                     binary_rtp: true,
                 },
                 NOW + 1,
-                Some(100),
+                caller_p,
             )
             .unwrap();
         assert_eq!(p_resp.role, ParticipantRole::Presenter);
@@ -1271,7 +1844,7 @@ mod tests {
                     binary_rtp: true,
                 },
                 NOW + 1,
-                Some(200),
+                caller_v1_bad,
             )
             .unwrap_err();
         assert_eq!(
@@ -1290,7 +1863,7 @@ mod tests {
                     binary_rtp: true,
                 },
                 NOW + 1,
-                Some(201),
+                caller_v1,
             )
             .unwrap();
         let v2 = sfu
@@ -1303,14 +1876,13 @@ mod tests {
                     binary_rtp: false,
                 },
                 NOW + 1,
-                Some(202),
+                caller_v2,
             )
             .unwrap();
         assert_eq!(v1.role, ParticipantRole::Viewer);
         assert_eq!(v2.role, ParticipantRole::Viewer);
 
-        // Announce simulcast layers (low 200 kbps, high 1500 kbps) and start both viewers with
-        // high BWE so they select layer "h".
+        // Presenter announces simulcast layers on its own track; viewers report their own BWE.
         sfu.update_layers(
             room_id,
             SfuLayersRequest {
@@ -1325,9 +1897,21 @@ mod tests {
                         bitrate_bps: 1_500_000.0,
                     },
                 ],
+                subscriber_id: None,
+                bwe_bps: None,
+            },
+            caller_p,
+        )
+        .unwrap();
+        sfu.update_layers(
+            room_id,
+            SfuLayersRequest {
+                track_id: None,
+                layers: vec![],
                 subscriber_id: Some(v1.participant_id.clone()),
                 bwe_bps: Some(2_500_000.0),
             },
+            caller_v1,
         )
         .unwrap();
         sfu.update_layers(
@@ -1338,13 +1922,14 @@ mod tests {
                 subscriber_id: Some(v2.participant_id.clone()),
                 bwe_bps: Some(2_500_000.0),
             },
+            caller_v2,
         )
         .unwrap();
 
         // Delta packet before keyframe: SFU propagates ONE coalesced PLI back to publisher conn 100!
         let delta = mk_rtp_bytes(0x5555, 1, 3000, b"delta");
         let res1 = sfu
-            .ingest_rtp_bytes(room_id, "p-vid", "h", false, &delta)
+            .ingest_rtp_bytes(room_id, &p_resp.participant_id, "p-vid", "h", false, &delta)
             .unwrap();
         assert!(res1.forwarded.is_empty());
         assert_eq!(res1.keyframe_requests.len(), 1);
@@ -1359,14 +1944,21 @@ mod tests {
         // Second immediate delta is within room PLI cooldown -> 0 duplicate PLIs.
         let delta2 = mk_rtp_bytes(0x5555, 2, 6000, b"delta2");
         let res2 = sfu
-            .ingest_rtp_bytes(room_id, "p-vid", "h", false, &delta2)
+            .ingest_rtp_bytes(
+                room_id,
+                &p_resp.participant_id,
+                "p-vid",
+                "h",
+                false,
+                &delta2,
+            )
             .unwrap();
         assert!(res2.keyframe_requests.is_empty());
 
         // Keyframe arrives -> forwarded to v1 (binary_rtp=true) and v2 (binary_rtp=false).
         let kf = mk_rtp_bytes(0x5555, 3, 9000, b"keyframe");
         let res_kf = sfu
-            .ingest_rtp_bytes(room_id, "p-vid", "h", true, &kf)
+            .ingest_rtp_bytes(room_id, &p_resp.participant_id, "p-vid", "h", true, &kf)
             .unwrap();
         assert_eq!(res_kf.forwarded.len(), 2);
         let f_v1 = res_kf
@@ -1394,14 +1986,168 @@ mod tests {
 
         // Pausing v2's subscription stops forwarding to v2 while v1 keeps receiving.
         assert!(
-            sfu.pause_subscription(room_id, &v2.participant_id, "p-vid")
+            sfu.pause_subscription(room_id, Some(&v2.participant_id), "p-vid", caller_v2)
                 .unwrap()
+                .1
         );
         let kf_low = mk_rtp_bytes(0x6666, 1, 9000, b"low-kf");
         let res_low = sfu
-            .ingest_rtp_bytes(room_id, "p-vid", "l", true, &kf_low)
+            .ingest_rtp_bytes(room_id, &p_resp.participant_id, "p-vid", "l", true, &kf_low)
             .unwrap();
         assert_eq!(res_low.forwarded.len(), 1);
         assert_eq!(res_low.forwarded[0].subscriber_id, v1.participant_id);
+    }
+
+    #[test]
+    fn sfu_enforces_room_cap_track_ownership_and_blocks_hijack_and_kicks() {
+        let group_id = [0x99; 32];
+        let room1 = derive_room_id(&group_id, &[1; 16]);
+        let room2 = derive_room_id(&group_id, &[2; 16]);
+        let room3 = derive_room_id(&group_id, &[3; 16]);
+        let (dk_a, cert_a, m_a) = mk_member(10);
+        let (dk_v, cert_v, m_v) = mk_member(11);
+        let (_, _, m_outsider) = mk_member(12);
+
+        let caller_a = SfuCaller::Ws {
+            conn_id: 10,
+            peer_id: m_a.peer_id,
+            device_id: Some(m_a.device_id),
+        };
+        let caller_v = SfuCaller::Ws {
+            conn_id: 11,
+            peer_id: m_v.peer_id,
+            device_id: Some(m_v.device_id),
+        };
+        let caller_outsider = SfuCaller::Ws {
+            conn_id: 12,
+            peer_id: m_outsider.peer_id,
+            device_id: Some(m_outsider.device_id),
+        };
+
+        let sfu = SfuService::with_max_rooms(2);
+        let roster = AuthorizedRoster {
+            group_id,
+            epoch: 1,
+            members: vec![m_a.clone(), m_v.clone()],
+        };
+
+        // Outsider cannot create a room they are not a member of.
+        assert!(matches!(
+            sfu.upsert_roster(
+                room1,
+                SfuRosterRequest::from_roster(&roster),
+                caller_outsider
+            ),
+            Err(SfuServiceError::Forbidden(_))
+        ));
+
+        // Room cap enforced: 2 rooms succeed, 3rd returns ServiceUnavailable.
+        sfu.upsert_roster(room1, SfuRosterRequest::from_roster(&roster), caller_a)
+            .unwrap();
+        sfu.upsert_roster(room2, SfuRosterRequest::from_roster(&roster), caller_a)
+            .unwrap();
+        assert!(matches!(
+            sfu.upsert_roster(room3, SfuRosterRequest::from_roster(&roster), caller_a),
+            Err(SfuServiceError::ServiceUnavailable(_))
+        ));
+
+        // Join presenter A (with track) and viewer V.
+        let a_joined = sfu
+            .join(
+                room1,
+                SfuJoinRequest {
+                    token_cbor_b64: mk_token_b64(room1, group_id, 10, &dk_a, &cert_a, 1),
+                    tracks: vec![SfuTrackSpec {
+                        track_id: "a-audio".into(),
+                        kind: "audio".into(),
+                        dd_ext_id: None,
+                    }],
+                    role: ParticipantRole::Presenter,
+                    binary_rtp: false,
+                },
+                NOW + 1,
+                caller_a,
+            )
+            .unwrap();
+        let v_joined = sfu
+            .join(
+                room1,
+                SfuJoinRequest {
+                    token_cbor_b64: mk_token_b64(room1, group_id, 11, &dk_v, &cert_v, 2),
+                    tracks: vec![],
+                    role: ParticipantRole::Viewer,
+                    binary_rtp: false,
+                },
+                NOW + 1,
+                caller_v,
+            )
+            .unwrap();
+
+        // Viewer cannot inject RTP on presenter's track (either directly or via WS helper).
+        let rtp = mk_rtp_bytes(0x1234, 1, 960, b"forged-rtp");
+        assert!(matches!(
+            sfu.ingest_rtp_bytes(room1, &v_joined.participant_id, "a-audio", "", true, &rtp),
+            Err(SfuServiceError::Forbidden(_))
+        ));
+        assert!(matches!(
+            sfu.ingest_rtp_bytes_from_ws(room1, 11, "a-audio", "", true, &rtp, false),
+            Err(SfuServiceError::Forbidden(_))
+        ));
+        // Unadmitted connection cannot inject RTP.
+        assert!(matches!(
+            sfu.ingest_rtp_bytes_from_ws(room1, 12, "a-audio", "", true, &rtp, false),
+            Err(SfuServiceError::Forbidden(_))
+        ));
+
+        // Viewer cannot kick presenter via leave, pause presenter's subscription, or alter presenter's track layers.
+        assert!(matches!(
+            sfu.leave(room1, Some(&a_joined.participant_id), caller_v),
+            Err(SfuServiceError::Forbidden(_))
+        ));
+        assert!(matches!(
+            sfu.pause_subscription(room1, Some(&a_joined.participant_id), "a-audio", caller_v),
+            Err(SfuServiceError::Forbidden(_))
+        ));
+        assert!(matches!(
+            sfu.update_layers(
+                room1,
+                SfuLayersRequest {
+                    track_id: Some("a-audio".into()),
+                    layers: vec![],
+                    subscriber_id: None,
+                    bwe_bps: None,
+                },
+                caller_v,
+            ),
+            Err(SfuServiceError::Forbidden(_))
+        ));
+
+        // Viewer & outsider cannot hijack roster; epoch = u64::MAX and huge jumps rejected even from presenter.
+        let mut next_roster = roster.clone();
+        next_roster.epoch = 2;
+        assert!(matches!(
+            sfu.upsert_roster(room1, SfuRosterRequest::from_roster(&next_roster), caller_v),
+            Err(SfuServiceError::Forbidden(_))
+        ));
+        assert!(matches!(
+            sfu.upsert_roster(
+                room1,
+                SfuRosterRequest::from_roster(&next_roster),
+                caller_outsider
+            ),
+            Err(SfuServiceError::Forbidden(_))
+        ));
+        let mut max_epoch = roster.clone();
+        max_epoch.epoch = u64::MAX;
+        assert!(matches!(
+            sfu.upsert_roster(room1, SfuRosterRequest::from_roster(&max_epoch), caller_a),
+            Err(SfuServiceError::BadRequest(_))
+        ));
+        let mut huge_jump = roster;
+        huge_jump.epoch = 1 + MAX_ROSTER_EPOCH_JUMP + 1;
+        assert!(matches!(
+            sfu.upsert_roster(room1, SfuRosterRequest::from_roster(&huge_jump), caller_a),
+            Err(SfuServiceError::BadRequest(_))
+        ));
     }
 }

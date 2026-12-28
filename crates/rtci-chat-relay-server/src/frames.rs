@@ -72,6 +72,9 @@ pub struct IncomingMessage {
     /// 32-byte blinded mailbox ID (64 hex chars) for `mailbox_fetch`, `mailbox_ack`,
     /// `mailbox_set_verifiers` (RCP-016).
     pub mailbox_id: Option<String>,
+    /// 32-byte hex `MailboxKey` proving ownership of a blinded `mailbox_id` when
+    /// `mailbox_id != peer_id` (RCP-016). Never stored or logged.
+    pub mailbox_key: Option<String>,
     /// Optional atomic drain flag on `mailbox_fetch`.
     pub drain: Option<bool>,
     /// Receipt IDs to delete and zeroize on `mailbox_ack`.

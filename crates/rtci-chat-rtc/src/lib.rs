@@ -1,4 +1,4 @@
-//! Async façade over the sans-I/O [`rtci`] peer connection (`Brainwires/rtci`), driven by
+//! Async façade over the sans-I/O [`rtci`] peer connection (`rtci-dev/rtci`), driven by
 //! `rtci-stream-driver`'s [`PeerDriver`].
 //!
 //! The engine does no I/O of its own; [`PeerDriver`] owns the sockets and timers of one

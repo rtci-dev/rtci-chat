@@ -438,8 +438,9 @@ jobs:
 
   reproducible:
     name: Reproducible Build Check
-    needs: [runners]
-    if: ${{ !cancelled() && needs.runners.result != 'failure' && github.event_name != 'pull_request' }}
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.event_name != 'pull_request_target'
     runs-on: [self-hosted, denext-linux-x64]
     timeout-minutes: 60
     steps:

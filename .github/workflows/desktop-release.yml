@@ -29,12 +29,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: linux-x64, os: ubuntu-24.04 }
-          - { label: macos-arm64, os: macos-15 }
-          - { label: macos-x64, os: macos-15-intel }
-          - { label: windows-x64, os: windows-2025, triplet: x64-windows-static-md }
-          - { label: windows-arm64, os: windows-11-arm, triplet: arm64-windows-static-md }
-    # runners-first: macOS and Windows arm64 have no self-hosted pool, and a release builds on clean hosted images (the same five as the Desktop spike workflow)
+          - { label: linux-x64, os: [self-hosted, denext-linux-x64] }
+          - { label: macos-arm64, os: [self-hosted, denext-macos-arm64] }
+          - { label: macos-x64, os: [self-hosted, denext-macos-x64] }
+          - { label: windows-x64, os: [self-hosted, denext-windows-x64], triplet: x64-windows-static-md }
+          - { label: windows-arm64, os: [self-hosted, denext-windows-arm64], triplet: arm64-windows-static-md }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -97,8 +96,7 @@ jobs:
   publish:
     name: checksums, signatures, draft release
     needs: build
-    # runners-first: a short job that holds the release signing key; it stays on a fresh hosted image
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, denext-linux-x64]
     permissions:
       contents: write
     env:

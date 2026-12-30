@@ -20,45 +20,13 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
-  runners:
-    name: pick runners
-    runs-on: ubuntu-latest
+  check-windows:
+    name: Cargo Check (Windows)
     if: >-
       github.event_name != 'pull_request_target' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
-    timeout-minutes: 5
-    permissions:
-      actions: read
-    outputs:
-      plan: ${{ steps.pick.outputs.plan }}
-    steps:
-      - id: pick
-        uses: Brainwires/.github/actions/pick-runners@7475d2c4523faa74d428c3607a8fe195c1f782ac # pick-runners
-        with:
-          jobs: >-
-            check_windows=windows-x64
-            check_desktop=linux-x64
-            deny=linux-x64
-            test=linux-x64
-            clippy=linux-x64
-            fmt=linux-x64
-            wasm=linux-x64
-            conformance=linux-x64
-            pwa_interop=linux-x64
-            turn_coturn=linux-x64
-            web=linux-x64
-            msrv=linux-x64
-            reproducible=linux-x64
-            image=linux-x64-docker
-          vars: ${{ toJSON(vars) }}
-
-  # No Linux `cargo check` job: Clippy runs `--all-targets` and Tests build everything.
-  check-windows:
-    name: Cargo Check (Windows)
-    needs: [runners]
-    if: ${{ !cancelled() && needs.runners.result != 'failure' }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').check_windows || 'windows-latest' }}
+    runs-on: [self-hosted, denext-windows-x64]
     defaults:
       run:
         shell: bash
@@ -79,9 +47,11 @@ jobs:
 
   check-desktop:
     name: Cargo Check (desktop app)
-    needs: [runners]
-    if: ${{ !cancelled() && needs.runners.result != 'failure' }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').check_desktop || 'ubuntu-24.04' }}
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, denext-linux-x64]
     steps:
       - uses: actions/checkout@v7.0.1
       - name: System packages
@@ -105,9 +75,11 @@ jobs:
 
   deny:
     name: Licence gate (cargo-deny)
-    needs: [runners]
-    if: ${{ !cancelled() && needs.runners.result != 'failure' }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').deny || 'ubuntu-latest' }}
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, denext-linux-x64]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: taiki-e/install-action@v2
@@ -122,9 +94,11 @@ jobs:
 
   test:
     name: Tests
-    needs: [runners]
-    if: ${{ !cancelled() && needs.runners.result != 'failure' }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').test || 'ubuntu-latest' }}
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, denext-linux-x64]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
@@ -150,9 +124,11 @@ jobs:
 
   clippy:
     name: Clippy
-    needs: [runners]
-    if: ${{ !cancelled() && needs.runners.result != 'failure' }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').clippy || 'ubuntu-latest' }}
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, denext-linux-x64]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
@@ -165,9 +141,11 @@ jobs:
 
   fmt:
     name: Rustfmt
-    needs: [runners]
-    if: ${{ !cancelled() && needs.runners.result != 'failure' }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').fmt || 'ubuntu-latest' }}
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, denext-linux-x64]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
@@ -177,9 +155,11 @@ jobs:
 
   wasm:
     name: WASM Build
-    needs: [runners]
-    if: ${{ !cancelled() && needs.runners.result != 'failure' }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').wasm || 'ubuntu-latest' }}
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, denext-linux-x64]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
@@ -192,9 +172,11 @@ jobs:
 
   conformance:
     name: Spec Conformance (clauses + vectors)
-    needs: [runners]
-    if: ${{ !cancelled() && needs.runners.result != 'failure' }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').conformance || 'ubuntu-latest' }}
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, denext-linux-x64]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
@@ -225,9 +207,11 @@ jobs:
     # addresses). One job, browsers in sequence: the Rust build dominates and a browser run takes
     # about a minute, so a matrix would rebuild (or ship ~100 MB of artifacts) three times for
     # nothing. Every browser step runs even when an earlier one failed.
-    needs: [runners]
-    if: ${{ !cancelled() && needs.runners.result != 'failure' }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').pwa_interop || 'ubuntu-latest' }}
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, denext-linux-x64]
     timeout-minutes: 75
     env:
       # The interop uses Playwright's browsers; puppeteer's Chrome is not needed here.
@@ -310,9 +294,11 @@ jobs:
     # a user would run: RTCI Chat operates none and the relay never offers one. The in-process
     # test server covers the same exchange in the Test job; this job catches a disagreement
     # with a real implementation (authentication, permissions, channel data, release).
-    needs: [runners]
-    if: ${{ !cancelled() && needs.runners.result != 'failure' }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').turn_coturn || 'ubuntu-latest' }}
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, denext-linux-x64]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
@@ -362,9 +348,11 @@ jobs:
     # and the test build that has the state lab) and drives both in three browsers under /pwa/
     # with the production Content-Security-Policy. What needs a relay or the desktop bot (real
     # flows, the interop) runs in the `pwa-interop` job, which builds them.
-    needs: [runners]
-    if: ${{ !cancelled() && needs.runners.result != 'failure' }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').web || 'ubuntu-latest' }}
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, denext-linux-x64]
     timeout-minutes: 45
     defaults:
       run:
@@ -433,9 +421,11 @@ jobs:
 
   msrv:
     name: MSRV (1.91.0)
-    needs: [runners]
-    if: ${{ !cancelled() && needs.runners.result != 'failure' }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').msrv || 'ubuntu-latest' }}
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, denext-linux-x64]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@master
@@ -450,7 +440,7 @@ jobs:
     name: Reproducible Build Check
     needs: [runners]
     if: ${{ !cancelled() && needs.runners.result != 'failure' && github.event_name != 'pull_request' }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').reproducible || 'ubuntu-latest' }}
+    runs-on: [self-hosted, denext-linux-x64]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1
@@ -465,9 +455,11 @@ jobs:
 
   image:
     name: Relay image (build + smoke checks)
-    needs: [runners]
-    if: ${{ !cancelled() && needs.runners.result != 'failure' }}
-    runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').image || 'ubuntu-latest' }}
+    if: >-
+      github.event_name != 'pull_request_target' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, denext-linux-x64]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1

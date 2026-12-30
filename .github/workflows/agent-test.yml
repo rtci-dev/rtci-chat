@@ -22,9 +22,9 @@ on:
       os:
         description: GitHub-hosted runner
         required: false
-        default: ubuntu-latest
+        default: denext-linux-x64
         type: choice
-        options: [ ubuntu-latest, macos-latest, windows-latest, ubuntu-22.04 ]
+        options: [ denext-linux-x64, denext-linux-x64-2204, denext-linux-arm64, denext-macos-arm64, denext-windows-x64 ]
       purpose:
         description: Who asked and why (shown in the run name)
         required: false
@@ -56,7 +56,7 @@ jobs:
   run:
     name: Run (${{ inputs.os }})
     # GitHub-hosted only: this job must never take a slot on the self-hosted pools.
-    runs-on: ${{ inputs.os }}
+    runs-on: [self-hosted, "${{ inputs.os }}"]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

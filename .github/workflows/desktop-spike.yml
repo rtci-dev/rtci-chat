@@ -25,12 +25,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: linux-x64, os: ubuntu-24.04 }
-          - { label: macos-arm64, os: macos-15 }
-          - { label: macos-x64, os: macos-15-intel }
-          - { label: windows-x64, os: windows-2025, triplet: x64-windows-static-md }
-          - { label: windows-arm64, os: windows-11-arm, triplet: arm64-windows-static-md }
-    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'desktop-spike'
+          - { label: linux-x64, os: [self-hosted, denext-linux-x64] }
+          - { label: macos-arm64, os: [self-hosted, denext-macos-arm64] }
+          - { label: macos-x64, os: [self-hosted, denext-macos-x64] }
+          - { label: windows-x64, os: [self-hosted, denext-windows-x64], triplet: x64-windows-static-md }
+          - { label: windows-arm64, os: [self-hosted, denext-windows-arm64], triplet: arm64-windows-static-md }
+    if: >-
+      (github.event_name == 'workflow_dispatch' || github.event.label.name == 'desktop-spike') &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     defaults:

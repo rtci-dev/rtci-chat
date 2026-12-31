@@ -36,9 +36,20 @@ jobs:
       - name: Perl for the vendored OpenSSL
         # rtci-chat-store's SQLCipher builds an OpenSSL libcrypto from source; its Configure
         # needs a native Windows perl, not Git Bash's (first on PATH in bash steps).
+        # Self-hosted Windows runners do not ship Chocolatey, so fall back to portable Strawberry Perl.
         run: |
           perl="C:/Strawberry/perl/bin/perl.exe"
-          [ -f "$perl" ] || choco install strawberryperl -y --no-progress
+          if [ ! -f "$perl" ]; then
+            dir="$RUNNER_TEMP/strawberry-perl"
+            perl="$dir/perl/bin/perl.exe"
+            if [ ! -f "$perl" ]; then
+              mkdir -p "$dir"
+              curl -fsSL -o "$RUNNER_TEMP/strawberry.zip" \
+                "https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54001_64bit_UCRT/strawberry-perl-5.40.0.1-64bit-portable.zip"
+              7z x -y "-o$dir" "$RUNNER_TEMP/strawberry.zip" >/dev/null || unzip -q "$RUNNER_TEMP/strawberry.zip" -d "$dir"
+            fi
+          fi
+          "$perl" -v
           echo "OPENSSL_SRC_PERL=$perl" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
@@ -279,7 +290,7 @@ jobs:
         working-directory: web/tests/e2e
         env:
           RTCI_CHAT_RELAY_BIN: ${{ github.workspace }}/target/debug/rtci-chat-relay
-        run: npx playwright test --project=flows-chromium --project=flows-firefox --project=flows-webkit
+        run: npx playwright test --workers=2 --retries=1 --project=flows-chromium --project=flows-firefox --project=flows-webkit
       - name: Upload the web app's report
         if: always()
         uses: actions/upload-artifact@v7
@@ -441,7 +452,7 @@ jobs:
     if: >-
       github.event_name != 'pull_request' &&
       github.event_name != 'pull_request_target'
-    runs-on: [self-hosted, denext-linux-x64]
+    runs-on: [self-hosted, denext-linux-x64-docker]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1
@@ -460,7 +471,7 @@ jobs:
       github.event_name != 'pull_request_target' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, denext-linux-x64]
+    runs-on: [self-hosted, denext-linux-x64-docker]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1

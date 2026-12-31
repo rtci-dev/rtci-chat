@@ -21,9 +21,23 @@ echo ""
 # (root), which the invoking user may not be able to delete; then a container deletes them.
 clean_dir() {
     rm -rf "$1" 2>/dev/null && return 0
-    docker run --rm -v "$(dirname "$1"):/parent" debian:bookworm-slim \
-        rm -rf "/parent/$(basename "$1")"
+    if [[ "${DOCKER_HOST:-}" != tcp://* ]]; then
+        docker run --rm -v "$(dirname "$1"):/parent" debian:bookworm-slim \
+            rm -rf "/parent/$(basename "$1")"
+    fi
     rm -rf "$1"
+}
+
+# Extract /artifacts from the built image via `docker create` + `docker cp` instead of
+# `docker run -v "$dir:/out"`, so it works with both local daemons and remote rootless
+# DinD sidecars (`DOCKER_HOST=tcp://...`) that cannot bind-mount the runner's filesystem.
+extract_artifacts() {
+    local image="$1"
+    local dest="$2"
+    local cid
+    cid="$(docker create "$image")"
+    docker cp "$cid:/artifacts/." "$dest/"
+    docker rm -f "$cid" >/dev/null
 }
 
 # Clean dist directory
@@ -40,7 +54,7 @@ docker build \
 
 # Extract artifacts
 echo "Extracting artifacts..."
-docker run --rm -v "$DIST_DIR:/out" "$IMAGE_NAME"
+extract_artifacts "$IMAGE_NAME" "$DIST_DIR"
 
 echo ""
 echo "=== Build Checksums ==="
@@ -62,7 +76,7 @@ if [ "${1:-}" = "--verify" ]; then
         --no-cache \
         "$PROJECT_DIR"
 
-    docker run --rm -v "$VERIFY_DIR:/out" "${IMAGE_NAME}-verify"
+    extract_artifacts "${IMAGE_NAME}-verify" "$VERIFY_DIR"
 
     echo ""
     echo "=== Comparing Checksums ==="

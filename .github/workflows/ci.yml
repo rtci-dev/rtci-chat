@@ -453,7 +453,7 @@ jobs:
       github.event_name != 'pull_request' &&
       github.event_name != 'pull_request_target'
     runs-on: [self-hosted, denext-linux-x64-docker]
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Build twice and compare SHA256SUMS
@@ -475,7 +475,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: docker/setup-buildx-action@v4
       - name: Build manifest (the Dockerfile's source check, as scripts/deploy.sh writes it)
         run: |
           {
@@ -484,15 +483,12 @@ jobs:
               | xargs -0 sha256sum
           } > build-manifest.sha256
       - name: Build the image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          load: true
-          tags: rtci-chat-relay:ci
-          cache-from: type=gha,scope=relay-image
-          cache-to: type=gha,scope=relay-image,mode=max
-          build-args: |
-            BUILD_COMMIT=${{ github.sha }}
+        run: |
+          docker build \
+            --provenance=false --sbom=false \
+            --build-arg BUILD_COMMIT=${{ github.sha }} \
+            -t rtci-chat-relay:ci \
+            .
       - name: Run it (signaling-only, no STUN; non-root, read-only root filesystem)
         # The same hardening and the same writable places as docker-compose.yml (S1): the
         # image's unprivileged user, no capabilities, a read-only root filesystem with tmpfs
@@ -501,7 +497,9 @@ jobs:
         # directory in production, a tmpfs here) and a named volume for /data (it takes the
         # image's uid 101 ownership). Nothing else is written at runtime.
         run: |
-          docker run -d --name rtci-chat-ci -p 127.0.0.1:8080:8080 \
+          docker rm -f rtci-chat-ci >/dev/null 2>&1 || true
+          docker volume rm -f rtci-chat-ci-data >/dev/null 2>&1 || true
+          docker run -d --name rtci-chat-ci -p 8080:8080 \
             --cap-drop ALL --read-only \
             --tmpfs /tmp:mode=1777,size=64m \
             --tmpfs /etc/nginx/conf.d:uid=101,gid=101,mode=0755,size=1m \
@@ -509,8 +507,15 @@ jobs:
             -e SIGNALING_ONLY=1 -e STUN_URIS= -e RTCI_CHAT_ANALYTICS=0 \
             -v rtci-chat-ci-data:/data rtci-chat-relay:ci
           docker exec rtci-chat-ci id -u | grep -qx 101
+          if [[ "${DOCKER_HOST:-}" == tcp://* ]]; then
+            RELAY_HOST="${DOCKER_HOST#tcp://}"
+            RELAY_HOST="${RELAY_HOST%%:*}"
+          else
+            RELAY_HOST="127.0.0.1"
+          fi
+          echo "RELAY_URL=http://${RELAY_HOST}:8080" >> "$GITHUB_ENV"
           for _ in $(seq 1 60); do
-            curl -fsS -o /dev/null http://127.0.0.1:8080/health && exit 0
+            curl -fsS -o /dev/null "http://${RELAY_HOST}:8080/health" && exit 0
             sleep 1
           done
           docker logs rtci-chat-ci
@@ -518,7 +523,10 @@ jobs:
       - name: Smoke checks
         env:
           EXPECT_COMMIT: ${{ github.sha }}
-        run: scripts/image-smoke.sh http://127.0.0.1:8080
-      - name: Container log
+        run: scripts/image-smoke.sh "$RELAY_URL"
+      - name: Container log and cleanup
         if: always()
-        run: docker logs rtci-chat-ci || true
+        run: |
+          docker logs rtci-chat-ci || true
+          docker rm -f rtci-chat-ci >/dev/null 2>&1 || true
+          docker volume rm -f rtci-chat-ci-data >/dev/null 2>&1 || true

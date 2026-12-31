@@ -51,7 +51,12 @@ jobs:
           fi
           "$perl" -v
           echo "OPENSSL_SRC_PERL=$perl" >> "$GITHUB_ENV"
+      - name: Configure LAN sccache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash .github/scripts/setup_sccache.sh
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: windows-check
       - run: cargo check --workspace
@@ -76,7 +81,12 @@ jobs:
       - name: Toolchain (apps/desktop/rust-toolchain.toml)
         working-directory: apps/desktop
         run: rustup show active-toolchain || rustup toolchain install
+      - name: Configure LAN sccache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash .github/scripts/setup_sccache.sh
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: desktop-check
           workspaces: apps/desktop
@@ -90,7 +100,7 @@ jobs:
       github.event_name != 'pull_request_target' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, denext-linux-x64]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: taiki-e/install-action@v2
@@ -113,7 +123,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
+      - name: Configure LAN sccache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash .github/scripts/setup_sccache.sh
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: linux-tests
       - uses: taiki-e/install-action@nextest
@@ -145,7 +160,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Configure LAN sccache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash .github/scripts/setup_sccache.sh
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: linux-clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -156,7 +176,7 @@ jobs:
       github.event_name != 'pull_request_target' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, denext-linux-x64]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
@@ -174,7 +194,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
+      - name: Configure LAN sccache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash .github/scripts/setup_sccache.sh
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: wasm-core
       - name: Install wasm-pack
@@ -187,11 +212,16 @@ jobs:
       github.event_name != 'pull_request_target' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, denext-linux-x64]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
+      - name: Configure LAN sccache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash .github/scripts/setup_sccache.sh
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: xtask
       - name: Spec-clause coverage report
@@ -232,7 +262,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      - name: Configure LAN sccache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash .github/scripts/setup_sccache.sh
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: linux-interop
       - uses: actions/setup-node@v7
@@ -314,7 +349,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
+      - name: Configure LAN sccache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash .github/scripts/setup_sccache.sh
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: linux-turn
       - name: Install coturn
@@ -373,7 +413,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      - name: Configure LAN sccache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash .github/scripts/setup_sccache.sh
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: wasm-core
       - name: Install wasm-pack
@@ -442,7 +487,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.91.0"
+      - name: Configure LAN sccache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash .github/scripts/setup_sccache.sh
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: msrv
       - run: cargo check --workspace
@@ -452,7 +502,7 @@ jobs:
     if: >-
       github.event_name != 'pull_request' &&
       github.event_name != 'pull_request_target'
-    runs-on: [self-hosted, denext-linux-x64-docker]
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7.0.1
@@ -471,7 +521,7 @@ jobs:
       github.event_name != 'pull_request_target' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, denext-linux-x64-docker]
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1

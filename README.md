@@ -202,6 +202,25 @@ denext task build        # the production export in web/out
 denext task test         # unit tests; `denext task e2e` and `e2e:flows` run the three browsers
 ```
 
+## RTCI Cloud Reference Blueprint
+
+Connect `rtci-chat` to managed sovereign STUN/TURN/TURNS relays and WebSocket signaling/presence channels on **[RTCI Cloud](https://cloud.rtci.dev)** (`us` / `eu` / BYOC):
+
+```bash
+# 1. Mint a scoped realtime + TURN capability JWT:
+curl -sS -X POST https://cloud.rtci.dev/v1/tokens \
+  -H "Authorization: Bearer $RTCI_CLOUD_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"room":"ops-hq","scopes":["chat:*","presence:*","turn:relay"]}'
+
+# 2. Use the returned WebSocket & TURN endpoints:
+#    Signaling / Presence: wss://cloud.rtci.dev/v1/realtime/<project_id>/ops-hq/ws?token=<jwt>
+#    REST Publish:         POST https://cloud.rtci.dev/v1/realtime/<project_id>/ops-hq/publish
+#    ICE / TURN Servers:   POST https://cloud.rtci.dev/v1/ice-servers
+```
+
+See the **Reference Blueprints** tab in the [RTCI Cloud Console](https://cloud.rtci.dev/console) for interactive token minting, or try the hosted **[RTCI Workspace](https://cloud.rtci.dev/workspace)** built on the same stack.
+
 ## Roadmap
 
 | Milestone | Scope |
